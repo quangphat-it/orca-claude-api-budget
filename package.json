@@ -1,0 +1,21 @@
+{
+  "name": "orca-claude-api-budget",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Orca plugin: Claude Code API spend tracker with a 5-hour budget in the status bar.",
+  "license": "MIT",
+  "author": "Trương Quang Phát",
+  "type": "module",
+  "scripts": {
+    "types": "orca plugin types .",
+    "typecheck": "tsc -p .",
+    "test": "orca plugin test .",
+    "package": "node scripts/package.mjs",
+    "validate:package": "node scripts/validate-package.mjs dist/plugin",
+    "verify": "npm run typecheck && npm test && npm run package && npm run validate:package"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "typescript": "7.1.2"
+  }
+}
