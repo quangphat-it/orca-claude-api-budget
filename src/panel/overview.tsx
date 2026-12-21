@@ -99,8 +99,8 @@ function WeekCard(props: { snapshot: BudgetSnapshot }) {
   )
 }
 
-function listModels(models: readonly { model: string; count: number }[]): string {
-  return models.map((entry) => `${entry.model} (${entry.count})`).join(', ')
+function listModels(models: readonly { model: string; count: number }[], omitted: number): string {
+  return models.map((entry) => `${entry.model} (${entry.count})`).join(', ') + (omitted > 0 ? ' +' + omitted + ' more' : '')
 }
 
 function ExclusionCallout(props: { snapshot: BudgetSnapshot }) {
@@ -111,8 +111,8 @@ function ExclusionCallout(props: { snapshot: BudgetSnapshot }) {
     <Callout tone="warning" title="Some requests are NOT in these totals">
       <Stack gap="xs">
         <Text>{`Last 7 days: ${excluded} request(s) with unknown models and ${incomplete} with incomplete usage are not counted.`}</Text>
-        {exclusions.excludedModels.length > 0 ? <Text>{`Unknown models: ${listModels(exclusions.excludedModels)}`}</Text> : null}
-        {exclusions.incompleteModels.length > 0 ? <Text>{`Incomplete usage: ${listModels(exclusions.incompleteModels)}`}</Text> : null}
+        {exclusions.excludedModels.length > 0 ? <Text>{`Unknown models: ${listModels(exclusions.excludedModels, exclusions.excludedModelsOmitted)}`}</Text> : null}
+        {exclusions.incompleteModels.length > 0 ? <Text>{`Incomplete usage: ${listModels(exclusions.incompleteModels, exclusions.incompleteModelsOmitted)}`}</Text> : null}
       </Stack>
     </Callout>
   )

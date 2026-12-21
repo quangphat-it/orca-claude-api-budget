@@ -1,14 +1,15 @@
 // The worker's state and its one update path: scan transcripts → merge → persist → price →
 // show. Side effects (Orca calls, clock, environment) come in through `TrackerDeps`, so the
 // whole flow runs in tests without Orca.
-import { DAY_MS } from '../core/budget/aggregates.ts'
+import { randomUUID } from 'node:crypto'
+import { DAY_MS, summarize } from '../core/budget/aggregates.ts'
 import { buildLedger, type Ledger } from '../core/budget/ledger.ts'
 import { computeSnapshot, type BudgetSnapshot } from '../core/budget/snapshot.ts'
 import { EMPTY_NOTIFY_STATE, type NotifyState } from '../core/budget/thresholds.ts'
 import { closeActiveAnchor, extendAnchors, resizeActiveAnchor, type SessionAnchor } from '../core/budget/windows.ts'
 import { exportRow } from '../core/export.ts'
 import { statusBarView, type StatusItemView } from '../core/format/status-bar-view.ts'
-import { DEFAULT_PRICING_CONTEXT, priceRequest, type PricingContext } from '../core/pricing/pricing-engine.ts'
+import { DEFAULT_PRICING_CONTEXT, type PricingContext } from '../core/pricing/pricing-engine.ts'
 import { OFFICIAL_PRICING } from '../core/pricing/rates.ts'
 import { DEFAULT_CONFIG, DEFAULT_SETTINGS, parseConfig, parseSettings, toEngineProfile, type BudgetSettings, type StoredConfig } from '../core/settings.ts'
 import { RequestIndex, usageDiffers } from '../core/usage/request-merge.ts'
@@ -37,7 +38,16 @@ export type TrackerDeps = {
 
 export const STATUS_ITEM_5H = 'budget-5h'
 export const STATUS_ITEM_7D = 'budget-7d'
-const EXPORT_PAGE_SIZE = 2000
+const EXPORT_LIMIT = 900 * 1024
+const EXPORT_TTL = 10 * 60_000
+type PinnedExport = {
+  id: string
+  records: RequestRecord[]
+  context: PricingContext
+  expires: number
+  offsets: number[]
+  timer: NodeJS.Timeout
+}
 const HOUR_MS = 3_600_000
 const NEW_SESSION_NOTICE_MS = 10 * 60_000
 
@@ -45,12 +55,13 @@ type ScanState = { report: ScanReport | null; at: number | null; ms: number | nu
 
 export class BudgetTracker {
   readonly #deps: TrackerDeps
-  readonly #repository: Repository
+  #repository: Repository
+  #pinned: PinnedExport | null = null
   #settings: BudgetSettings = DEFAULT_SETTINGS
   #config: StoredConfig = DEFAULT_CONFIG
   #problems = { settings: [] as string[], config: [] as string[], store: [] as string[] }
   #source: TranscriptSource
-  readonly #index = new RequestIndex()
+  #index = new RequestIndex()
   readonly #dayKeys = new Map<string, Set<string>>()
   #checkpoints = new Map<string, FileCheckpoint>()
   #anchors: SessionAnchor[] = []
@@ -66,8 +77,8 @@ export class BudgetTracker {
 
   constructor(deps: TrackerDeps) {
     this.#deps = deps
-    this.#repository = new Repository(deps.storage)
     this.#source = resolveSource('', deps.env)
+    this.#repository = new Repository(deps.storage, this.#source.profileId)
   }
 
   get settings(): BudgetSettings {
@@ -80,9 +91,27 @@ export class BudgetTracker {
 
   /** Loads persisted state, then scans. Rejects only when storage is from a newer plugin. */
   async start(): Promise<void> {
-    await this.#loadSettings()
-    await this.#loadConfig()
-    const stored = await this.#repository.load()
+    await this.#enqueue(async () => {
+      await this.#loadConfig()
+      await this.#loadSettings(true)
+      await this.#scanNow()
+    })
+  }
+
+  async #loadProfile(source: TranscriptSource): Promise<void> {
+    const repository = new Repository(this.#deps.storage, source.profileId)
+    const stored = await repository.load()
+    this.#source = source
+    this.#repository = repository
+    this.clearExport()
+    this.#index = new RequestIndex()
+    this.#dayKeys.clear()
+    this.#ledger = null
+    this.#skips = {}
+    this.#differingCopies = 0
+    this.#lastUpdateAt = null
+    this.#scan = { report: null, at: null, ms: null }
+    this.#checkpoints.clear()
     this.#problems.store = stored.problems
     for (const record of stored.records) this.#index.upsert(record)
     for (const record of this.#index.values()) this.#addDayKey(record)
@@ -92,7 +121,6 @@ export class BudgetTracker {
     this.#anchors = stored.anchors
     this.#notifyState = stored.notify
     this.#history = stored.history
-    await this.scan()
   }
 
   /** Runs serialized with every other state change. */
@@ -142,7 +170,7 @@ export class BudgetTracker {
       return
     }
     // Requests older than retention were already archived; reading them again would recount.
-    if (outcome.record.ts < horizon) return
+    if (shardDay(outcome.record.ts) < shardDay(horizon)) return
     const result = this.#index.upsert(outcome.record)
     if (result.outcome === 'unchanged') return
     if (result.previous) {
@@ -171,18 +199,11 @@ export class BudgetTracker {
     let pruned = false
     for (const [day, keys] of this.#dayKeys) {
       if (day >= horizonDay) continue
-      const archived = this.#history[day] ?? { costNano: 0, requests: 0, processedTokens: 0 }
-      for (const key of keys) {
-        const record = this.#index.get(key)
-        const priced = record && priceRequest(record, this.#pricingContext())
-        if (record && priced?.status === 'priced') {
-          archived.costNano += priced.costNano
-          archived.requests += 1
-          archived.processedTokens += (record.usage.input ?? 0) + (record.usage.output ?? 0) + (record.usage.cacheRead ?? 0) + (record.usage.cacheWrite ?? 0)
-        }
-        this.#index.delete(key)
-      }
-      this.#history[day] = archived
+      const records = [...keys].map((key) => this.#index.get(key)).filter((record): record is RequestRecord => !!record)
+      const ledger = buildLedger(records, this.#pricingContext(), this.#config.excludedProjects)
+      const { costNano, requests, processedTokens } = summarize(ledger.tracked)
+      this.#history[day] = { costNano, requests, processedTokens }
+      for (const key of keys) this.#index.delete(key)
       this.#dayKeys.delete(day)
       dirtyDays.add(day)
       pruned = true
@@ -285,7 +306,7 @@ export class BudgetTracker {
     const { state, alerts } = alertScopes(snapshot, this.#settings, this.#notifyState, this.#config.thresholds)
     const changed = JSON.stringify(state) !== JSON.stringify(this.#notifyState)
     this.#notifyState = state
-    if (changed) await this.#deps.storage.set('notify', state)
+    if (changed) await this.#repository.saveNotify(state)
     if (!this.#settings.notificationsEnabled) return
     for (const alert of alerts) {
       const { title, body } = alertText(alert, snapshot, this.#settings)
@@ -301,13 +322,21 @@ export class BudgetTracker {
     await this.#deps.notify('Claude API Budget: new budget session', `A ${this.#settings.sessionHours}h local budget window started.`)
   }
 
-  async #loadSettings(): Promise<void> {
+  async #loadSettings(initial = false): Promise<void> {
     const parsed = parseSettings(await this.#deps.readSettings())
+    const source = resolveSource(parsed.settings.claudeConfigDir, this.#deps.env)
+    if (initial || source.profileId !== this.#source.profileId) await this.#loadProfile(source)
+    this.#source = source
     this.#settings = parsed.settings
     this.#problems.settings = parsed.problems
-    const source = resolveSource(parsed.settings.claudeConfigDir, this.#deps.env)
-    if (source.projectsDir !== this.#source.projectsDir) this.#checkpoints = new Map()
-    this.#source = source
+  }
+
+  async #refreshAnchors(): Promise<void> {
+    this.#ledger = null
+    const before = JSON.stringify(this.#anchors)
+    this.#updateAnchors()
+    if (before !== JSON.stringify(this.#anchors)) await this.#repository.saveAnchors(this.#anchors)
+    await this.#publish()
   }
 
   async #loadConfig(): Promise<void> {
@@ -322,19 +351,15 @@ export class BudgetTracker {
       const before = this.#source.projectsDir
       await this.#loadSettings()
       this.#ledger = null
-      if (before !== this.#source.projectsDir) await this.#scanNow()
-      else {
-        this.#updateAnchors()
-        await this.#publish()
-      }
+      if (before !== this.#source.projectsDir && this.#settings.trackingEnabled) await this.#scanNow()
+      else await this.#refreshAnchors()
     })
   }
 
   reloadConfig(): Promise<void> {
     return this.#enqueue(async () => {
       await this.#loadConfig()
-      this.#ledger = null
-      await this.#publish()
+      await this.#refreshAnchors()
     })
   }
 
@@ -345,8 +370,7 @@ export class BudgetTracker {
       await this.#deps.storage.set('config', parsed.config)
       this.#config = parsed.config
       this.#problems.config = []
-      this.#ledger = null
-      await this.#publish()
+      await this.#refreshAnchors()
       return []
     })
   }
@@ -380,7 +404,17 @@ export class BudgetTracker {
   }
 
   dashboard(): Promise<DashboardData> {
-    return this.#enqueue(async () => ({
+    return this.#enqueue(async () => {
+      const data = this.#dashboardData()
+      if (Buffer.byteLength(JSON.stringify(data)) > 1024 * 1024) {
+        throw new Error('Dashboard data too large for Orca. Check stored configuration and identifiers.')
+      }
+      return data
+    })
+  }
+
+  #dashboardData(): DashboardData {
+    return {
       snapshot: this.snapshot(),
       settings: this.#settings,
       config: this.#config,
@@ -388,6 +422,7 @@ export class BudgetTracker {
         projectsDir: this.#source.projectsDir,
         scan: { ...this.#scan, paused: !this.#settings.trackingEnabled },
         storedRecords: this.#index.size,
+        iterationRequests: [...this.#index.values()].filter((record) => record.flags.iterations).length,
         ledger: this.#getLedger(),
         skips: this.#skips,
         differingCopies: this.#differingCopies,
@@ -396,17 +431,55 @@ export class BudgetTracker {
         lastUpdateAt: this.#lastUpdateAt,
         problems: this.#problemsList()
       })
-    }))
+    }
   }
 
-  exportPage(page: number): Promise<ExportPage> {
+  clearExport(): void {
+    if (this.#pinned) clearTimeout(this.#pinned.timer)
+    this.#pinned = null
+  }
+
+  #pinExport(): PinnedExport {
+    this.clearExport()
+    const excluded = new Set(this.#config.excludedProjects.map((name) => name.toLowerCase()))
+    const records = [...this.#index.values()].filter((record) => !excluded.has(record.project.toLowerCase()))
+    this.#pinned = {
+      id: randomUUID(),
+      records: records.sort((a, b) => a.ts - b.ts),
+      context: this.#pricingContext(),
+      expires: this.#deps.now() + EXPORT_TTL,
+      offsets: [0],
+      timer: setTimeout(() => this.clearExport(), EXPORT_TTL).unref()
+    }
+    return this.#pinned
+  }
+
+  exportPage(page: number, exportId?: string): Promise<ExportPage> {
     return this.#enqueue(async () => {
-      const records = [...this.#index.values()].sort((first, second) => first.ts - second.ts)
-      const context = this.#pricingContext()
-      const start = page * EXPORT_PAGE_SIZE
-      const rows = records.slice(start, start + EXPORT_PAGE_SIZE).map((record) => exportRow(record, context))
-      const nextPage = start + EXPORT_PAGE_SIZE < records.length ? page + 1 : null
-      return { rows, total: records.length, nextPage }
+      const pin = page === 0 ? this.#pinExport() : this.#pinned
+      if (pin && pin.expires <= this.#deps.now()) this.clearExport()
+      if (!pin || !this.#pinned || (page !== 0 && pin.id !== exportId) || !Number.isSafeInteger(page)) {
+        throw new Error('invalid_params: Export expired or replaced. Prepare the export again.')
+      }
+      const start = pin.offsets[page]
+      if (start === undefined) throw new Error('invalid_params: Unknown export page.')
+      const answer: ExportPage = { exportId: pin.id, rows: [], total: pin.records.length, nextPage: page + 1 }
+      let bytes = Buffer.byteLength(JSON.stringify(answer)) + 4
+      for (let i = start; i < pin.records.length; i++) {
+        const row = exportRow(pin.records[i]!, pin.context)
+        bytes += Buffer.byteLength(JSON.stringify(row)) + 1
+        if (bytes > EXPORT_LIMIT) break
+        answer.rows.push(row)
+      }
+      const end = start + answer.rows.length
+      if (end === pin.records.length) {
+        answer.nextPage = null
+        this.clearExport()
+      } else if (end === start) {
+        this.clearExport()
+        throw new Error('invalid_params: A single usage row exceeds the export page limit.')
+      } else pin.offsets[page + 1] = end
+      return answer
     })
   }
 

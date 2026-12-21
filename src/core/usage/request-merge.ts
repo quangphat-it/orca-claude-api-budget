@@ -22,11 +22,12 @@ function maxDefined(first: number | undefined, second: number | undefined): numb
   return Math.max(first, second)
 }
 
-/** The copy whose attribution (session, project, model) wins: earliest, then by session id. */
+/** The copy whose attribution (session, project, model) wins: earliest, then deterministic tie-breakers. */
 function primaryOf(first: RequestRecord, second: RequestRecord): RequestRecord {
   if (first.ts !== second.ts) return first.ts < second.ts ? first : second
   if (first.sessionId !== second.sessionId) return first.sessionId < second.sessionId ? first : second
-  return first.project <= second.project ? first : second
+  if (first.project !== second.project) return first.project < second.project ? first : second
+  return first.model <= second.model ? first : second
 }
 
 function minDefined(first: string | undefined, second: string | undefined): string | undefined {
@@ -42,6 +43,7 @@ export function mergeRequests(first: RequestRecord, second: RequestRecord): Requ
     const value = maxDefined(first.usage[key], second.usage[key])
     if (value !== undefined) usage[key] = value
   }
+  const iterations = first.flags.iterations === true || second.flags.iterations === true
   const merged: RequestRecord = {
     key: primary.key,
     ts: primary.ts,
@@ -51,7 +53,8 @@ export function mergeRequests(first: RequestRecord, second: RequestRecord): Requ
     usage,
     flags: {
       sidechain: first.flags.sidechain && second.flags.sidechain,
-      fallbackCredit: first.flags.fallbackCredit || second.flags.fallbackCredit
+      fallbackCredit: first.flags.fallbackCredit || second.flags.fallbackCredit,
+      ...(iterations ? { iterations: true } : {})
     }
   }
   const serviceTier = minDefined(first.serviceTier, second.serviceTier)

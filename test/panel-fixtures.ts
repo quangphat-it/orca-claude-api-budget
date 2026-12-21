@@ -31,6 +31,7 @@ export function buildDashboard(options: FixtureOptions = {}): DashboardData {
   const diagnostics = buildDiagnostics({
     projectsDir: '/home/user/.claude/projects',
     scan: { report: { status: 'ok', filesSeen: 2, filesRead: 2, filesRestarted: 0, linesRead: 10, errors: [] }, at: now, ms: 12, paused: false },
+    iterationRequests: records.filter((record) => record.flags.iterations).length,
     storedRecords: records.length,
     ledger,
     skips: { malformed: 1 },

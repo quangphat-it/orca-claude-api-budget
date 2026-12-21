@@ -88,3 +88,25 @@ test('RequestIndex reports added, updated and unchanged', () => {
   assert.equal(index.size, 1)
   assert.equal(index.get(first.key)?.usage.output, 5)
 })
+
+test('mergeRequests is commutative when ts, sessionId and project tie on different models', () => {
+  const opus = makeRequest({ model: 'claude-opus-5-5' })
+  const sonnet = makeRequest({ model: 'claude-sonnet-5-5' })
+  assert.deepEqual(mergeRequests(opus, sonnet), mergeRequests(sonnet, opus))
+  assert.equal(mergeRequests(sonnet, opus).model, 'claude-opus-5-5')
+})
+
+test('parseTranscriptLine records non-empty usage.iterations as a boolean flag without storing contents and merges with OR', () => {
+  const empty = parsed(transcriptLine({ id: 'msg_iter_0', usage: { ...usageBlock({}), iterations: [] } }))
+  assert.equal(empty.flags.iterations, undefined)
+
+  const withIter = parsed(
+    transcriptLine({ id: 'msg_iter_1', usage: { ...usageBlock({}), iterations: [{ type: 'compaction', text: 'SECRET_ITER' }] } })
+  )
+  assert.equal(withIter.flags.iterations, true)
+  assert.ok(!JSON.stringify(withIter).includes('SECRET_ITER'))
+
+  const withoutIter = makeRequest({ key: withIter.key })
+  assert.equal(mergeRequests(withoutIter, withIter).flags.iterations, true)
+  assert.equal(mergeRequests(withIter, withoutIter).flags.iterations, true)
+})

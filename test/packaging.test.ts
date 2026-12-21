@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -139,4 +139,37 @@ test('packages the real repository and validates it', () => {
   }
   assert.equal(files.some((file) => file.startsWith('test/')), false)
   assert.deepEqual(validatePackage(outDir).errors, [])
+})
+
+test('packaging refuses unrelated nonempty outputs and protects source trees', () => {
+  writeManifest()
+  write('src/main.ts', 'export {}')
+  write('src/panel.tsx', 'export {}')
+  write('other/user.txt', 'preserve')
+  assert.ok(buildPackage({ root, outDir: join(root, 'other') }).problems.length)
+  assert.ok(existsSync(join(root, 'other/user.txt')))
+  assert.ok(buildPackage({ root, outDir: root }).problems.length)
+  const outDir = join(root, 'out')
+  assert.deepEqual(buildPackage({ root, outDir }).problems, [])
+  assert.ok(existsSync(join(outDir, '.qfa-package-output')))
+  assert.deepEqual(buildPackage({ root, outDir }).problems, [])
+})
+
+test('documentation describes implemented dashboard and export isolation', () => {
+  for (const file of ['README.md', 'ARCHITECTURE.md', 'CHANGELOG.md']) {
+    const doc = readFileSync(join(REPO_ROOT, file), 'utf8')
+    assert.doesNotMatch(doc, /still being written|panel was not written|only place that touches .*Orca/)
+    assert.ok(/pinned|pins/i.test(doc))
+  }
+})
+
+test('a marked source checkout cannot be mistaken for a generated plugin', () => {
+  writeManifest()
+  write('src/main.ts', 'export {}')
+  write('src/panel.tsx', 'export {}')
+  write('other/src/main.ts', 'important')
+  write('other/orca-plugin.json', '{}')
+  write('other/.qfa-package-output', '')
+  assert.ok(buildPackage({ root, outDir: join(root, 'other') }).problems.length)
+  assert.equal(readFileSync(join(root, 'other/src/main.ts'), 'utf8'), 'important')
 })

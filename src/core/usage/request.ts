@@ -20,6 +20,8 @@ export type RequestFlags = {
   sidechain: boolean
   /** `fallback_credit` was non-null on some copy; its billing meaning is unknown. */
   fallbackCredit: boolean
+  /** `usage.iterations` was a non-empty array on some copy; contents are never stored. */
+  iterations?: boolean
 }
 
 /** One billable request after every copy of its `message.id` has been merged. */

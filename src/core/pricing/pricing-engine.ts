@@ -70,8 +70,15 @@ export function processedTokens(usage: UsageCounts): number {
   return promptTokens(usage) + (usage.output ?? 0)
 }
 
+const SCALE_DENOM = 1_000_000n
+const SCALE_HALF = 500_000n
+
+function own<T>(record: Readonly<Record<string, T>> | undefined, key: string): T | undefined {
+  return record && Object.hasOwn(record, key) ? record[key] : undefined
+}
+
 export function priceRequest(request: RequestRecord, context: PricingContext): PricingResult {
-  const model = context.aliases[request.model] ?? request.model
+  const model = own(context.aliases, request.model) ?? request.model
   const resolved = resolveRates(model, request.ts, context)
   if (!resolved) {
     return { status: 'excluded', model }
@@ -87,8 +94,8 @@ export function priceRequest(request: RequestRecord, context: PricingContext): P
   if (!usage || !tokenRates || reasons.length > 0) {
     return { status: 'incomplete', model, reasons: reasons.length > 0 ? reasons : ['missing-usage'] }
   }
-  const permille = applyPermille(geoPermille, resolved.multiplierPermille)
-  const breakdown = tokenBreakdown(usage, tokenRates, permille)
+  const factor = BigInt(geoPermille) * BigInt(resolved.multiplierPermille)
+  const breakdown = tokenBreakdown(usage, tokenRates, factor)
   const costNano =
     breakdown.input + breakdown.output + breakdown.cacheRead + breakdown.cacheWrite + breakdown.webSearch
   return { status: 'priced', model, costNano, breakdown, pricingVersion: resolved.version }
@@ -98,7 +105,7 @@ type ResolvedPricing = { pricing: ModelPricing; version: string; multiplierPermi
 
 function resolveRates(model: string, ts: number, context: PricingContext): ResolvedPricing | null {
   const custom = context.mode === 'custom' ? context.custom : undefined
-  const customRates = custom?.models[model]
+  const customRates = own(custom?.models, model)
   if (custom && customRates) {
     return {
       pricing: { standard: customRates },
@@ -107,37 +114,53 @@ function resolveRates(model: string, ts: number, context: PricingContext): Resol
     }
   }
   const table = [...context.tables].reverse().find((candidate) => candidate.effectiveFrom <= ts)
-  const pricing = table?.models[model]
+  const pricing = own(table?.models, model)
   if (!table || !pricing) {
     return null
   }
-  return { pricing, version: table.version, multiplierPermille: custom?.multiplierPermille ?? 1000 }
+  const version = custom ? `${table.version}+custom:${custom.name}` : table.version
+  return { pricing, version, multiplierPermille: custom?.multiplierPermille ?? 1000 }
 }
 
 function completeUsage(usage: UsageCounts, reasons: IncompleteReason[]): CompleteUsage | null {
-  const { input, output, cacheRead, cacheWrite, cacheWrite5m, cacheWrite1h } = usage
+  const { input, output, cacheRead } = usage
   if (input === undefined || output === undefined || cacheRead === undefined) {
     reasons.push('missing-usage')
     return null
   }
-  const hasDetail = cacheWrite5m !== undefined || cacheWrite1h !== undefined
-  const detailSum = (cacheWrite5m ?? 0) + (cacheWrite1h ?? 0)
-  if (!hasDetail && (cacheWrite ?? 0) > 0) {
+  const cache = resolveCacheWrite(usage, reasons)
+  if (!cache) return null
+  return { input, output, cacheRead, ...cache, webSearch: usage.webSearch ?? 0 }
+}
+
+function resolveCacheWrite(
+  usage: UsageCounts,
+  reasons: IncompleteReason[]
+): { cacheWrite5m: number; cacheWrite1h: number } | null {
+  const { cacheWrite, cacheWrite5m, cacheWrite1h } = usage
+  if (cacheWrite5m !== undefined && cacheWrite1h !== undefined) {
+    if (cacheWrite !== undefined && cacheWrite !== cacheWrite5m + cacheWrite1h) {
+      reasons.push('cache-detail-mismatch')
+      return null
+    }
+    return { cacheWrite5m, cacheWrite1h }
+  }
+  if (cacheWrite === undefined) {
+    reasons.push('missing-usage')
+    return null
+  }
+  if (cacheWrite5m === undefined && cacheWrite1h === undefined) {
+    if (cacheWrite === 0) return { cacheWrite5m: 0, cacheWrite1h: 0 }
     reasons.push('cache-ttl-unknown')
     return null
   }
-  if (hasDetail && cacheWrite !== undefined && cacheWrite !== detailSum) {
+  const present = cacheWrite5m ?? cacheWrite1h ?? 0
+  const inferred = cacheWrite - present
+  if (inferred < 0) {
     reasons.push('cache-detail-mismatch')
     return null
   }
-  return {
-    input,
-    output,
-    cacheRead,
-    cacheWrite5m: cacheWrite5m ?? 0,
-    cacheWrite1h: cacheWrite1h ?? 0,
-    webSearch: usage.webSearch ?? 0
-  }
+  return { cacheWrite5m: cacheWrite5m ?? inferred, cacheWrite1h: cacheWrite1h ?? inferred }
 }
 
 function geoMultiplier(geo: string | undefined, reasons: IncompleteReason[]): number {
@@ -170,17 +193,21 @@ function selectRates(
   return { ...base, input: pricing.fast.input, output: pricing.fast.output }
 }
 
-function applyPermille(first: number, second: number): number {
-  return Math.round((first * second) / 1000)
+function scaleNano(nano: bigint, factor: bigint): number {
+  if (nano === 0n) return 0
+  if (factor === SCALE_DENOM) return Number(nano)
+  return Number((nano * factor + SCALE_HALF) / SCALE_DENOM)
 }
 
-function tokenBreakdown(usage: CompleteUsage, rates: TokenRates, permille: number): CostBreakdown {
-  const scale = (nano: number): number => Math.round((nano * permille) / 1000)
+function tokenBreakdown(usage: CompleteUsage, rates: TokenRates, factor: bigint): CostBreakdown {
   return {
-    input: scale(usage.input * rates.input),
-    output: scale(usage.output * rates.output),
-    cacheRead: scale(usage.cacheRead * rates.cacheRead),
-    cacheWrite: scale(usage.cacheWrite5m * rates.cacheWrite5m + usage.cacheWrite1h * rates.cacheWrite1h),
+    input: scaleNano(BigInt(usage.input) * BigInt(rates.input), factor),
+    output: scaleNano(BigInt(usage.output) * BigInt(rates.output), factor),
+    cacheRead: scaleNano(BigInt(usage.cacheRead) * BigInt(rates.cacheRead), factor),
+    cacheWrite: scaleNano(
+      BigInt(usage.cacheWrite5m) * BigInt(rates.cacheWrite5m) + BigInt(usage.cacheWrite1h) * BigInt(rates.cacheWrite1h),
+      factor
+    ),
     webSearch: usage.webSearch * WEB_SEARCH_NANO_USD
   }
 }

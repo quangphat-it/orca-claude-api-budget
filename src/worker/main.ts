@@ -71,7 +71,7 @@ class Runtime {
       orca.panels.handle('budget.rebuild', async () => ({ ok: true as const, records: await tracker.rebuild() })),
       orca.panels.handle('budget.alignReset', async () => ({ message: await tracker.alignReset() })),
       orca.panels.handle('budget.config.save', async ({ config }) => ({ problems: await tracker.saveConfig(config) })),
-      orca.panels.handle('budget.export.page', ({ page }) => tracker.exportPage(page))
+      orca.panels.handle('budget.export.page', ({ page, exportId }) => tracker.exportPage(page, exportId))
     )
     this.#registerCommands()
   }
@@ -158,6 +158,7 @@ class Runtime {
     this.#closeWatcher()
     for (const disposable of this.#disposables.splice(0)) disposable.dispose()
     await this.tracker.idle()
+    this.tracker.clearExport()
     // Work queued before stop may have re-armed the poll timer; clear it once it has settled.
     if (this.#pollTimer) clearInterval(this.#pollTimer)
   }

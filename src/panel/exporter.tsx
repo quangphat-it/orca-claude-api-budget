@@ -2,7 +2,7 @@ import { atom, Button, files, plugin, read, Row, set, Spinner, Stack, Text } fro
 import { toCsv, type ExportRow } from '../core/export.ts'
 import type { ExportPage } from '../protocol.ts'
 import { describeError } from './state.ts'
-import { ErrorCallout, TRACKED_ONLY } from './shared.tsx'
+import { ErrorCallout, exceedsBytes, TRACKED_ONLY } from './shared.tsx'
 
 type ExportState = { rows: ExportRow[] | null; preparing: boolean; status: string | null; error: string | null }
 
@@ -11,8 +11,10 @@ const exportState = atom<ExportState>({ rows: null, preparing: false, status: nu
 async function fetchAllRows(): Promise<ExportRow[]> {
   const rows: ExportRow[] = []
   let page: number | null = 0
+  let exportId: string | undefined
   while (page !== null) {
-    const answer: ExportPage = await plugin.request('budget.export.page', { page })
+    const answer: ExportPage = await plugin.request('budget.export.page', exportId ? { page, exportId } : { page })
+    exportId = answer.exportId
     rows.push(...answer.rows)
     page = answer.nextPage
   }
@@ -34,10 +36,15 @@ type SaveRequest = { rows: ExportRow[]; format: 'csv' | 'json' }
 function saveExport(request: SaveRequest): Promise<void> {
   const now = new Date()
   const isCsv = request.format === 'csv'
+  const data = isCsv ? toCsv(request.rows) : JSON.stringify({ exportedAt: now.toISOString(), rows: request.rows }, null, 2)
+  if (exceedsBytes(data, 64 * 1024 * 1024)) {
+    recordSaveResult(null, 'Export exceeds the 64 MiB save limit. Try CSV or exclude some projects.')
+    return Promise.resolve()
+  }
   const saving = files.saveAs({
     suggestedName: `claude-api-usage-${now.toISOString().slice(0, 10)}.${request.format}`,
     mimeType: isCsv ? 'text/csv' : 'application/json',
-    data: isCsv ? toCsv(request.rows) : JSON.stringify({ exportedAt: now.toISOString(), rows: request.rows }, null, 2)
+    data
   })
   return saving.then(
     (result) => recordSaveResult(`Save ${request.format.toUpperCase()}: ${result.status}`, null),

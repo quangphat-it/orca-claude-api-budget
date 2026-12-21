@@ -3,9 +3,9 @@
 // Session mode: a window opens at the first tracked request after the previous one ended and
 // lasts `durationMs`. Opened windows are persisted as anchors so a late record never moves an
 // existing window; a late record that falls in a gap opens a window clipped to the next one.
-// Rolling mode: the window is always [now - duration, now).
+// Rolling mode: the window is always (now - duration, now].
 
-export type SessionAnchor = { start: number; durationMs: number }
+export type SessionAnchor = { start: number; durationMs: number; closed?: true }
 
 export type WindowView = {
   kind: 'session' | 'rolling'
@@ -50,18 +50,31 @@ export function extendAnchors(
   return result
 }
 
-/** Applies a changed duration setting to the window still running, never to closed ones. */
-export function resizeActiveAnchor(anchors: readonly SessionAnchor[], durationMs: number, now: number): SessionAnchor[] {
-  const last = anchors[anchors.length - 1]
-  if (!last || now >= anchorEnd(last) || last.durationMs === durationMs) return [...anchors]
-  return [...anchors.slice(0, -1), { start: last.start, durationMs }]
+function activeAnchorIndex(anchors: readonly SessionAnchor[], now: number): number {
+  return anchors.findIndex((anchor) => now >= anchor.start && now < anchorEnd(anchor))
 }
 
-/** Ends the running window now: a local accounting reset that never touches a provider quota. */
+/** Applies a changed duration setting to the window still running, never to closed ones. */
+export function resizeActiveAnchor(anchors: readonly SessionAnchor[], durationMs: number, now: number): SessionAnchor[] {
+  const index = activeAnchorIndex(anchors, now)
+  const active = index === -1 ? undefined : anchors[index]
+  if (!active || active.closed || active.durationMs === durationMs) return [...anchors]
+  const next = anchors[index + 1]
+  const bounded = next ? Math.min(durationMs, next.start - active.start) : durationMs
+  if (bounded === active.durationMs) return [...anchors]
+  const copy = [...anchors]
+  copy[index] = { start: active.start, durationMs: bounded }
+  return copy
+}
+
+/** Ends the running window through `now` inclusive: a local accounting reset that never touches a provider quota. */
 export function closeActiveAnchor(anchors: readonly SessionAnchor[], now: number): SessionAnchor[] {
-  const last = anchors[anchors.length - 1]
-  if (!last || now >= anchorEnd(last)) return [...anchors]
-  return [...anchors.slice(0, -1), { start: last.start, durationMs: Math.max(1, now - last.start) }]
+  const index = activeAnchorIndex(anchors, now)
+  const active = index === -1 ? undefined : anchors[index]
+  if (!active || active.closed) return [...anchors]
+  const copy = [...anchors]
+  copy[index] = { start: active.start, durationMs: now - active.start + 1, closed: true }
+  return copy
 }
 
 type Spend = { ts: number; costNano: number }
@@ -72,18 +85,19 @@ export function sessionView(
   budgetNano: number,
   now: number
 ): WindowView {
-  const last = anchors[anchors.length - 1]
-  if (!last || now >= anchorEnd(last) || now < last.start) {
+  const index = activeAnchorIndex(anchors, now)
+  const active = index === -1 ? undefined : anchors[index]
+  if (!active || active.closed) {
     return view({ kind: 'session', active: false, start: null, end: null, budgetNano, now, inWindow: [] })
   }
-  const end = anchorEnd(last)
-  const inWindow = spends.filter((spend) => spend.ts >= last.start && spend.ts < end)
-  return view({ kind: 'session', active: true, start: last.start, end, budgetNano, now, inWindow, nextChangeAt: end })
+  const end = anchorEnd(active)
+  const inWindow = spends.filter((spend) => spend.ts >= active.start && spend.ts < end)
+  return view({ kind: 'session', active: true, start: active.start, end, budgetNano, now, inWindow, nextChangeAt: end })
 }
 
 export function rollingView(spends: readonly Spend[], durationMs: number, budgetNano: number, now: number): WindowView {
   const start = now - durationMs
-  const inWindow = spends.filter((spend) => spend.ts >= start && spend.ts < now)
+  const inWindow = spends.filter((spend) => spend.ts > start && spend.ts <= now)
   const oldest = inWindow[0]
   const nextChangeAt = oldest ? oldest.ts + durationMs : null
   return view({ kind: 'rolling', active: true, start, end: now, budgetNano, now, inWindow, nextChangeAt })

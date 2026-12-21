@@ -145,3 +145,73 @@ test('historical pricing: a request uses the table in force at its timestamp', (
   assert.equal(before.status === 'priced' && before.pricingVersion, OFFICIAL_PRICING.version)
   assert.equal(costOf(after), 9000)
 })
+
+test('prototype-property model names never bypass the allowlist or produce NaN', () => {
+  const usage = { input: 1000, output: 1000, cacheRead: 0, cacheWrite: 0, cacheWrite5m: 0, cacheWrite1h: 0 }
+  const direct = priceRequest(makeRequest({ model: 'toString', usage }), DEFAULT_PRICING_CONTEXT)
+  assert.deepEqual(direct, { status: 'excluded', model: 'toString' })
+  const aliased = priceRequest(makeRequest({ model: 'gw/bad', usage }), {
+    ...DEFAULT_PRICING_CONTEXT,
+    aliases: { 'gw/bad': 'toString' }
+  })
+  assert.deepEqual(aliased, { status: 'excluded', model: 'toString' })
+  const customAliased = priceRequest(makeRequest({ model: 'gw/bad', usage }), {
+    ...DEFAULT_PRICING_CONTEXT,
+    mode: 'custom',
+    aliases: { 'gw/bad': 'toString' },
+    custom: { name: 'gw', multiplierPermille: 1000, models: {} }
+  })
+  assert.deepEqual(customAliased, { status: 'excluded', model: 'toString' })
+})
+
+test('missing cacheWrite or single detail without aggregate is incomplete; single detail with aggregate infers the other', () => {
+  const noCacheWrite = priceRequest(makeRequest({ usage: { input: 100, output: 50, cacheRead: 0 } }), DEFAULT_PRICING_CONTEXT)
+  assert.deepEqual(noCacheWrite, { status: 'incomplete', model: 'claude-sonnet-5-5', reasons: ['missing-usage'] })
+
+  const only5mNoAgg = priceRequest(makeRequest({ usage: { input: 100, output: 50, cacheRead: 0, cacheWrite5m: 50 } }), DEFAULT_PRICING_CONTEXT)
+  assert.deepEqual(only5mNoAgg, { status: 'incomplete', model: 'claude-sonnet-5-5', reasons: ['missing-usage'] })
+
+  const bothDetailsNoAgg = priceRequest(
+    makeRequest({ usage: { input: 0, output: 0, cacheRead: 0, cacheWrite5m: 60, cacheWrite1h: 40 } }),
+    DEFAULT_PRICING_CONTEXT
+  )
+  assert.equal(costOf(bothDetailsNoAgg), 60 * 2500 + 40 * 4000)
+
+  const aggAnd5m = priceRequest(
+    makeRequest({ usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 100, cacheWrite5m: 60 } }),
+    DEFAULT_PRICING_CONTEXT
+  )
+  assert.equal(costOf(aggAnd5m), 60 * 2500 + 40 * 4000)
+
+  const aggAnd1h = priceRequest(
+    makeRequest({ usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 100, cacheWrite1h: 40 } }),
+    DEFAULT_PRICING_CONTEXT
+  )
+  assert.equal(costOf(aggAnd1h), 60 * 2500 + 40 * 4000)
+
+  const detailExceedsAgg = priceRequest(
+    makeRequest({ usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 100, cacheWrite5m: 120 } }),
+    DEFAULT_PRICING_CONTEXT
+  )
+  assert.deepEqual(detailExceedsAgg, { status: 'incomplete', model: 'claude-sonnet-5-5', reasons: ['cache-detail-mismatch'] })
+})
+
+test('US geo plus custom multiplier scales once with BigInt and stamps custom pricingVersion', () => {
+  const context: PricingContext = {
+    ...DEFAULT_PRICING_CONTEXT,
+    mode: 'custom',
+    custom: { name: 'gw', multiplierPermille: 1005, models: {} }
+  }
+  const result = priceRequest(
+    makeRequest({
+      model: 'claude-opus-5-5',
+      geo: 'us',
+      usage: { input: 0, output: 1_000_000, cacheRead: 0, cacheWrite: 0, cacheWrite5m: 0, cacheWrite1h: 0 }
+    }),
+    context
+  )
+  assert.equal(result.status, 'priced')
+  if (result.status !== 'priced') return
+  assert.equal(result.costNano, 22_110_000_000)
+  assert.equal(result.pricingVersion, `${OFFICIAL_PRICING.version}+custom:gw`)
+})

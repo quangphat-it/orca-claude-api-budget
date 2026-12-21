@@ -23,12 +23,13 @@ export function evaluateThresholds(
   scopes: readonly AlertScope[],
   thresholds: readonly number[]
 ): { state: NotifyState; alerts: Alert[] } {
-  const fired: Record<string, number[]> = {}
+  const fired: Record<string, number[]> = { ...state.fired }
+  const sorted = [...thresholds].sort((first, second) => first - second)
   const alerts: Alert[] = []
   for (const scope of scopes) {
     const previous = state.fired[scope.key] ?? []
     const kept = scope.rolling ? previous.filter((threshold) => scope.percent >= threshold - REARM_MARGIN) : previous
-    const crossed = thresholds.filter((threshold) => scope.percent >= threshold && !kept.includes(threshold))
+    const crossed = sorted.filter((threshold) => scope.percent >= threshold && !kept.includes(threshold))
     const highest = crossed[crossed.length - 1]
     // One alert per scope per pass: crossing 80 and 90 at once only reports 90.
     if (highest !== undefined) alerts.push({ scope, threshold: highest })

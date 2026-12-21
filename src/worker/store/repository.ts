@@ -1,14 +1,5 @@
-// Plugin storage layout (schema 1). Storage has no transactions, so writes go in an order that
-// makes a crash harmless: request shards first, then windows and alert state, checkpoints
-// last. A crash in between only replays lines, and replay is idempotent (see request-merge).
-//
-//   meta            { schemaVersion }
-//   shard:<UTC day> { v, records: RequestRecord[] }   requests by the UTC day of their timestamp
-//   checkpoints     { v, profileId, files: { <path>: FileCheckpoint } }
-//   anchors         { v, anchors: SessionAnchor[] }
-//   notify          NotifyState
-//   history         { v, days: { <UTC day>: ArchivedDay } }  totals of pruned requests
-//   config          StoredConfig (written by the dashboard)
+// Profile data is isolated so changing Claude folders cannot mix spend or alerts.
+// Commit checkpoints last so an interrupted write replays the missing lines.
 import type { JsonValue, StorageApi } from 'orca'
 import type { RequestRecord } from '../../core/usage/request.ts'
 import type { SessionAnchor } from '../../core/budget/windows.ts'
@@ -56,19 +47,33 @@ function isRecord(value: unknown): value is RequestRecord {
   return (
     isObject(value) &&
     typeof value.key === 'string' &&
-    typeof value.ts === 'number' &&
+    typeof value.ts === 'number' && Math.abs(value.ts) <= 8.64e15 &&
     typeof value.model === 'string' &&
     typeof value.sessionId === 'string' &&
     typeof value.project === 'string' &&
     isObject(value.usage) &&
-    isObject(value.flags)
+    Object.values(value.usage).every((count) => typeof count === 'number' && Number.isInteger(count) && count >= 0) &&
+    [value.geo, value.speed, value.serviceTier].every((field) => field === undefined || typeof field === 'string') &&
+    isObject(value.flags) &&
+    typeof value.flags.sidechain === 'boolean' &&
+    typeof value.flags.fallbackCredit === 'boolean' &&
+    (value.flags.iterations === undefined || typeof value.flags.iterations === 'boolean')
+  )
+}
+
+function isCheckpoint(value: unknown): value is FileCheckpoint {
+  if (!isObject(value) || typeof value.ino !== 'string' || typeof value.head !== 'string') return false
+  return [value.offset, value.size, value.mtimeMs, value.headLength].every(
+    (n) => typeof n === 'number' && Number.isFinite(n) && n >= 0
   )
 }
 
 export class Repository {
+  readonly #prefix: string
   readonly #store: KeyValueStore
 
-  constructor(store: KeyValueStore) {
+  constructor(store: KeyValueStore, profileId: string) {
+    this.#prefix = 'p:' + profileId + ':'
     this.#store = store
   }
 
@@ -76,8 +81,13 @@ export class Repository {
     await this.#checkSchema()
     const problems: string[] = []
     const keys = await this.#store.keys()
+    for (const key of keys) {
+      if (key.startsWith(SHARD_PREFIX) || ['anchors', 'notify', 'history', 'checkpoints'].includes(key)) {
+        await this.#store.delete(key)
+      }
+    }
     const records: RequestRecord[] = []
-    for (const key of keys.filter((name) => name.startsWith(SHARD_PREFIX))) {
+    for (const key of keys.filter((name) => name.startsWith(this.#prefix + SHARD_PREFIX))) {
       const shard = await this.#store.get(key)
       const list = isObject(shard) && Array.isArray(shard.records) ? shard.records : null
       if (!list || !list.every(isRecord)) {
@@ -85,15 +95,16 @@ export class Repository {
         await this.#store.delete(key)
         continue
       }
-      records.push(...list)
+      for (const record of list) records.push(record)
     }
+    const droppedShard = problems.length > 0
     const checkpoints = await this.#loadCheckpoints(problems)
     return {
       records,
       // A dropped shard means its requests must be read again from the transcripts.
-      checkpoints: problems.length > 0 ? null : checkpoints,
+      checkpoints: droppedShard ? null : checkpoints,
       anchors: await this.#loadAnchors(problems),
-      notify: parseNotifyState(await this.#store.get('notify')),
+      notify: parseNotifyState(await this.#store.get(this.#prefix + 'notify')),
       history: await this.#loadHistory(),
       problems
     }
@@ -107,29 +118,30 @@ export class Repository {
   }
 
   async #loadCheckpoints(problems: string[]): Promise<StoredState['checkpoints']> {
-    const raw = await this.#store.get('checkpoints')
+    const raw = await this.#store.get(this.#prefix + 'checkpoints')
     if (raw === null || raw === undefined) return null
     if (!isObject(raw) || typeof raw.profileId !== 'string' || !isObject(raw.files)) {
       problems.push('checkpoints were unreadable; transcripts will be read again')
       return null
     }
-    return { profileId: raw.profileId, files: raw.files as Record<string, FileCheckpoint> }
+    const files = Object.entries(raw.files).filter((entry): entry is [string, FileCheckpoint] => isCheckpoint(entry[1]))
+    if (files.length !== Object.keys(raw.files).length) problems.push('Invalid file checkpoints were dropped')
+    return { profileId: raw.profileId, files: Object.fromEntries(files) }
   }
 
   async #loadAnchors(problems: string[]): Promise<SessionAnchor[]> {
-    const raw = await this.#store.get('anchors')
+    const raw = await this.#store.get(this.#prefix + 'anchors')
     if (raw === null || raw === undefined) return []
     const list = isObject(raw) && Array.isArray(raw.anchors) ? raw.anchors : null
-    const valid = list?.every((item) => isObject(item) && typeof item.start === 'number' && typeof item.durationMs === 'number')
-    if (!list || !valid) {
-      problems.push('budget windows were unreadable and are rebuilt from requests')
-      return []
-    }
-    return list as SessionAnchor[]
+    const valid = list?.filter((item): item is SessionAnchor => isObject(item) && Number.isFinite(item.start) &&
+      typeof item.durationMs === 'number' && Number.isFinite(item.durationMs) && item.durationMs > 0 &&
+      (item.closed === undefined || item.closed === true))
+    if (!list || list.length !== valid?.length) problems.push('Invalid budget windows were dropped')
+    return valid ?? []
   }
 
   async #loadHistory(): Promise<Record<string, ArchivedDay>> {
-    const raw = await this.#store.get('history')
+    const raw = await this.#store.get(this.#prefix + 'history')
     return isObject(raw) && isObject(raw.days) ? (raw.days as Record<string, ArchivedDay>) : {}
   }
 
@@ -140,24 +152,28 @@ export class Repository {
     checkpoints: { profileId: string; files: Record<string, FileCheckpoint> }
   }): Promise<void> {
     for (const [day, records] of batch.shards) {
-      const key = `${SHARD_PREFIX}${day}`
+      const key = this.#prefix + `${SHARD_PREFIX}${day}`
       if (records.length === 0) await this.#store.delete(key)
       else await this.#store.set(key, json({ v: SCHEMA_VERSION, records }))
     }
-    await this.#store.set('anchors', json({ v: SCHEMA_VERSION, anchors: batch.anchors }))
-    await this.#store.set('notify', json(batch.notify))
-    await this.#store.set('checkpoints', json({ v: SCHEMA_VERSION, ...batch.checkpoints }))
+    await this.#store.set(this.#prefix + 'anchors', json({ v: SCHEMA_VERSION, anchors: batch.anchors }))
+    await this.#store.set(this.#prefix + 'notify', json(batch.notify))
+    await this.#store.set(this.#prefix + 'checkpoints', json({ v: SCHEMA_VERSION, ...batch.checkpoints }))
+  }
+
+  async saveNotify(state: NotifyState): Promise<void> {
+    await this.#store.set(this.#prefix + 'notify', json(state))
   }
 
   async saveAnchors(anchors: readonly SessionAnchor[]): Promise<void> {
-    await this.#store.set('anchors', json({ v: SCHEMA_VERSION, anchors }))
+    await this.#store.set(this.#prefix + 'anchors', json({ v: SCHEMA_VERSION, anchors }))
   }
 
   async saveHistory(days: Record<string, ArchivedDay>): Promise<void> {
-    await this.#store.set('history', json({ v: SCHEMA_VERSION, days }))
+    await this.#store.set(this.#prefix + 'history', json({ v: SCHEMA_VERSION, days }))
   }
 
   async clearCheckpoints(): Promise<void> {
-    await this.#store.delete('checkpoints')
+    await this.#store.delete(this.#prefix + 'checkpoints')
   }
 }

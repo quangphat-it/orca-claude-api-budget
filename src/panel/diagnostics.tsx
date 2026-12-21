@@ -43,6 +43,7 @@ function diagnosticsItems(data: DashboardData) {
     { label: 'Files seen', value: d.source.filesSeen },
     { label: 'Last scan', value: formatTime(d.source.lastScanAt, settings.timeZone) },
     { label: 'Last scan duration', value: d.source.lastScanMs === null ? '—' : `${d.source.lastScanMs} ms` },
+    { label: 'Requests with iterations', value: d.iterationRequests },
     { label: 'Records stored', value: d.records.stored },
     { label: 'Records tracked', value: d.records.tracked },
     { label: 'Records excluded', value: d.records.excluded },
@@ -79,7 +80,7 @@ function Problems(props: { data: DashboardData }) {
 
 export function DiagnosticsTab(props: { data: DashboardData }) {
   const busy = read(maintenanceOutcome).busy
-  const models = props.data.diagnostics.detectedModels.slice(0, 25)
+  const { detectedModels: models, detectedModelsOmitted } = props.data.diagnostics
   return (
     <Stack gap="md">
       <KeyValue items={diagnosticsItems(props.data)} />
@@ -95,6 +96,7 @@ export function DiagnosticsTab(props: { data: DashboardData }) {
         emptyText="No models detected yet"
         maxHeight="md"
       />
+      {detectedModelsOmitted > 0 ? <Text>{'+' + detectedModelsOmitted + ' more'}</Text> : null}
       <Heading level={3}>Problems</Heading>
       <Problems data={props.data} />
       <Row gap="xs" wrap>

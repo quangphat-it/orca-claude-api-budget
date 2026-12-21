@@ -6,7 +6,6 @@ import {
   countByModel,
   dailySeries,
   dayKey,
-  inRange,
   onDay,
   summarize,
   type BreakdownRow,
@@ -19,6 +18,7 @@ import { rollingView, sessionView, type SessionAnchor, type WindowView } from '.
 export const NANO_PER_USD = 1_000_000_000
 const HOUR_MS = 3_600_000
 const BREAKDOWN_ROWS = 25
+const EXCLUSION_MODELS_LIMIT = 20
 const CHART_DAYS = 30
 
 export type ScopeExclusions = { excluded: number; incomplete: number }
@@ -39,7 +39,9 @@ export type BudgetSnapshot = {
     today: ScopeExclusions
     week: ScopeExclusions
     excludedModels: { model: string; count: number }[]
+    excludedModelsOmitted: number
     incompleteModels: { model: string; count: number }[]
+    incompleteModelsOmitted: number
   }
 }
 
@@ -56,12 +58,10 @@ export function computeSnapshot(ledger: Ledger, anchors: readonly SessionAnchor[
       : sessionView(anchors, ledger.tracked, budgetNano, now)
   const today = dayKey(now, settings.timeZone)
   const weekStart = now - WEEK_MS
-  const todayRequests = onDay(ledger.tracked, today, settings.timeZone)
-  const weekRequests = inRange(ledger.tracked, weekStart, now + 1)
-  const todaySummary = summarize(todayRequests)
+  const inWeek = (item: { ts: number }): boolean => item.ts > weekStart && item.ts <= now
+  const todaySummary = summarize(onDay(ledger.tracked, today, settings.timeZone))
+  const weekRequests = ledger.tracked.filter(inWeek)
   const weekSummary = summarize(weekRequests)
-  // With no window running, the last window-length of time is the scope for exclusions.
-  const windowRange = window.start === null ? { start: now - durationMs, end: now + 1 } : { start: window.start, end: window.end ?? now }
   return {
     generatedAt: now,
     window,
@@ -75,14 +75,49 @@ export function computeSnapshot(ledger: Ledger, anchors: readonly SessionAnchor[
     models: breakdownBy(weekRequests, (request) => request.model, BREAKDOWN_ROWS),
     sessions: breakdownBy(weekRequests, (request) => request.sessionId, BREAKDOWN_ROWS),
     projects: breakdownBy(weekRequests, (request) => request.project, BREAKDOWN_ROWS),
-    exclusions: {
-      window: scopeExclusions(ledger, (item) => item.ts >= windowRange.start && item.ts < windowRange.end),
-      today: scopeExclusions(ledger, (item) => dayKey(item.ts, settings.timeZone) === today),
-      week: scopeExclusions(ledger, (item) => item.ts >= weekStart),
-      excludedModels: countByModel(ledger.excluded.filter((item) => item.ts >= weekStart)),
-      incompleteModels: countByModel(ledger.incomplete.filter((item) => item.ts >= weekStart))
-    }
+    exclusions: buildExclusions(ledger, { window, durationMs, now, today, timeZone: settings.timeZone, inWeek })
   }
+}
+
+type ExclusionScopeInput = {
+  window: WindowView
+  durationMs: number
+  now: number
+  today: string
+  timeZone: string
+  inWeek: (item: { ts: number }) => boolean
+}
+
+function buildExclusions(ledger: Ledger, scope: ExclusionScopeInput): BudgetSnapshot['exclusions'] {
+  const inWindow = windowScopeMatcher(scope.window, scope.durationMs, scope.now)
+  const excludedModels = capModels(countByModel(ledger.excluded.filter(scope.inWeek)), EXCLUSION_MODELS_LIMIT)
+  const incompleteModels = capModels(countByModel(ledger.incomplete.filter(scope.inWeek)), EXCLUSION_MODELS_LIMIT)
+  return {
+    window: scopeExclusions(ledger, inWindow),
+    today: scopeExclusions(ledger, (item) => dayKey(item.ts, scope.timeZone) === scope.today),
+    week: scopeExclusions(ledger, scope.inWeek),
+    excludedModels: excludedModels.items,
+    excludedModelsOmitted: excludedModels.omitted,
+    incompleteModels: incompleteModels.items,
+    incompleteModelsOmitted: incompleteModels.omitted
+  }
+}
+
+function windowScopeMatcher(window: WindowView, durationMs: number, now: number): (item: UntrackedRequest) => boolean {
+  if (window.kind === 'session' && window.start !== null) {
+    const start = window.start
+    const end = window.end ?? now
+    return (item) => item.ts >= start && item.ts < end
+  }
+  const start = now - durationMs
+  return (item) => item.ts > start && item.ts <= now
+}
+
+function capModels(
+  rows: readonly { model: string; count: number }[],
+  limit: number
+): { items: { model: string; count: number }[]; omitted: number } {
+  return { items: rows.slice(0, limit), omitted: Math.max(0, rows.length - limit) }
 }
 
 function periodBudget(spentNano: number, budgetUsd: number): PeriodBudget {

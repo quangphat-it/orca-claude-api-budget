@@ -6,6 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Per-profile storage and home directory expansion for a leading ~ in the Claude config folder.
+- Rolling intervals use (now - duration, now]. Repricing updates stored session anchors.
+- The dashboard pins exports for up to ten minutes, pages by byte size, excludes configured projects and saves through files.saveAs.
+- Checked storage entries, replay-safe daily archives and protected package destinations.
+
 - Worker that reads Claude Code transcripts (`projects/**/*.jsonl`, `CLAUDE_CONFIG_DIR`, or a configured folder) read-only, with `fs.watch` plus polling.
 - Incremental tail reader with checkpoints (offset, size, mtime, inode, head hash); handles partial lines, truncation and rotation.
 - Global dedup by `<profileId>:<message.id>` with a commutative, idempotent per-field maximum merge.

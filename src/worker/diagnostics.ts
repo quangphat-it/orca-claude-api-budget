@@ -7,6 +7,7 @@ import type { ScanReport } from './collector/transcript-scanner.ts'
 
 export const PLUGIN_VERSION = '0.1.0'
 export const MIN_ORCA_VERSION = '1.4.248'
+const DETECTED_MODELS_LIMIT = 50
 
 export type Diagnostics = {
   pluginVersion: string
@@ -23,8 +24,10 @@ export type Diagnostics = {
   skippedLines: Partial<Record<SkipReason, number>>
   /** Request ids whose copies reported different usage; merged by taking the largest value. */
   differingCopies: number
+  iterationRequests: number
   pricing: { mode: string; label: string; officialVersion: string; verifiedOn: string; source: string }
   detectedModels: { model: string; requests: number; tracked: boolean }[]
+  detectedModelsOmitted: number
   lastUpdateAt: number | null
   problems: string[]
 }
@@ -36,6 +39,7 @@ export type DiagnosticsInput = {
   ledger: Ledger
   skips: Partial<Record<SkipReason, number>>
   differingCopies: number
+  iterationRequests: number
   pricingMode: string
   pricingLabel: string
   lastUpdateAt: number | null
@@ -45,6 +49,7 @@ export type DiagnosticsInput = {
 export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
   const report = input.scan.report
   const status = input.scan.paused ? 'paused' : (report?.status ?? 'not-scanned')
+  const detected = detectedModels(input.ledger)
   return {
     pluginVersion: PLUGIN_VERSION,
     minOrcaVersion: MIN_ORCA_VERSION,
@@ -64,6 +69,7 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
     },
     skippedLines: input.skips,
     differingCopies: input.differingCopies,
+    iterationRequests: input.iterationRequests,
     pricing: {
       mode: input.pricingMode,
       label: input.pricingLabel,
@@ -71,13 +77,14 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
       verifiedOn: OFFICIAL_PRICING.verifiedOn,
       source: OFFICIAL_PRICING.source
     },
-    detectedModels: detectedModels(input.ledger),
+    detectedModels: detected.models,
+    detectedModelsOmitted: detected.omitted,
     lastUpdateAt: input.lastUpdateAt,
     problems: input.problems
   }
 }
 
-function detectedModels(ledger: Ledger): Diagnostics['detectedModels'] {
+function detectedModels(ledger: Ledger): { models: Diagnostics['detectedModels']; omitted: number } {
   const counts = new Map<string, { requests: number; tracked: boolean }>()
   const add = (model: string, tracked: boolean): void => {
     const entry = counts.get(model) ?? { requests: 0, tracked }
@@ -87,7 +94,11 @@ function detectedModels(ledger: Ledger): Diagnostics['detectedModels'] {
   for (const request of ledger.tracked) add(request.model, true)
   for (const request of ledger.incomplete) add(request.model, true)
   for (const request of ledger.excluded) add(request.model || '(none)', false)
-  return [...counts.entries()]
+  const all = [...counts.entries()]
     .map(([model, entry]) => ({ model, ...entry }))
-    .sort((first, second) => second.requests - first.requests)
+    .sort((first, second) => second.requests - first.requests || (first.model < second.model ? -1 : first.model > second.model ? 1 : 0))
+  return {
+    models: all.slice(0, DETECTED_MODELS_LIMIT),
+    omitted: Math.max(0, all.length - DETECTED_MODELS_LIMIT)
+  }
 }

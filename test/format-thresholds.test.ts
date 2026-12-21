@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { budgetUsd, countdown, usd } from '../src/core/format/display.ts'
 import { MAX_TOOLTIP_LENGTH, statusBarView, toneForPercent, type TrackerHealth } from '../src/core/format/status-bar-view.ts'
 import { evaluateThresholds, EMPTY_NOTIFY_STATE, type AlertScope } from '../src/core/budget/thresholds.ts'
+import { alertScopes } from '../src/worker/alerts.ts'
 import { buildLedger } from '../src/core/budget/ledger.ts'
 import { computeSnapshot } from '../src/core/budget/snapshot.ts'
 import { extendAnchors } from '../src/core/budget/windows.ts'
@@ -103,4 +104,40 @@ test('rolling thresholds re-arm only after dropping 5 points below', () => {
   assert.equal(evaluateThresholds(fired.state, [rolling(79)], [80]).alerts.length, 0)
   const dropped = evaluateThresholds(fired.state, [rolling(74)], [80])
   assert.equal(evaluateThresholds(dropped.state, [rolling(80)], [80]).alerts.length, 1)
+})
+
+test('evaluateThresholds preserves inactive scope keys and sorts unsorted thresholds', () => {
+  const first = evaluateThresholds(EMPTY_NOTIFY_STATE, [session(85, 'session:1')], [100, 80, 90])
+  assert.deepEqual(first.alerts.map((alert) => alert.threshold), [80])
+  const rollingOnly = evaluateThresholds(first.state, [{ key: 'rolling:window', label: '5h', percent: 20, rolling: true }], [80, 90, 100])
+  assert.deepEqual(rollingOnly.state.fired['session:1'], [80])
+  const backToSession = evaluateThresholds(rollingOnly.state, [session(85, 'session:1')], [80, 90, 100])
+  assert.equal(backToSession.alerts.length, 0)
+
+  const unsorted = evaluateThresholds(EMPTY_NOTIFY_STATE, [session(105, 'session:2')], [100, 80, 90])
+  assert.deepEqual(unsorted.alerts.map((alert) => alert.threshold), [100])
+})
+
+test('alertScopes prunes session and day keys older than 8 days while keeping recent and rolling keys', () => {
+  const { snapshot, settings } = snapshotWith({ dailyBudgetUsd: 100 })
+  const dayMs = 86_400_000
+  const oldSessionKey = `session:${snapshot.generatedAt - 8 * dayMs - 1}`
+  const recentSessionKey = `session:${snapshot.generatedAt - 8 * dayMs + 1000}`
+  const state = {
+    fired: {
+      [oldSessionKey]: [80],
+      [recentSessionKey]: [80],
+      'day:2026-12-11': [80],
+      'day:2026-12-12': [80],
+      'rolling:window': [80],
+      'rolling:7d': [80]
+    }
+  }
+  const result = alertScopes(snapshot, settings, state, [80, 90, 100])
+  assert.equal(oldSessionKey in result.state.fired, false)
+  assert.equal(recentSessionKey in result.state.fired, true)
+  assert.equal('day:2026-12-11' in result.state.fired, false)
+  assert.equal('day:2026-12-12' in result.state.fired, true)
+  assert.deepEqual(result.state.fired['rolling:window'], [80])
+  assert.deepEqual(result.state.fired['rolling:7d'], [80])
 })

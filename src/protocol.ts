@@ -11,7 +11,7 @@ export type DashboardData = {
   diagnostics: Diagnostics
 }
 
-export type ExportPage = { rows: ExportRow[]; total: number; nextPage: number | null }
+export type ExportPage = { exportId: string; rows: ExportRow[]; total: number; nextPage: number | null }
 
 declare module 'orca' {
   // oxlint-disable-next-line typescript/consistent-type-definitions -- declaration merging needs an interface
@@ -21,7 +21,7 @@ declare module 'orca' {
     'budget.rebuild': { input: Record<string, never>; output: { ok: true; records: number } }
     'budget.alignReset': { input: Record<string, never>; output: { message: string } }
     'budget.config.save': { input: { config: StoredConfig }; output: { problems: string[] } }
-    'budget.export.page': { input: { page: number }; output: ExportPage }
+    'budget.export.page': { input: { page: number; exportId?: string }; output: ExportPage }
   }
   // oxlint-disable-next-line typescript/consistent-type-definitions -- declaration merging needs an interface
   interface PluginPanelEvents {

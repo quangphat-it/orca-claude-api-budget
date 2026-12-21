@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, truncateSync, unlinkSync, writeFileSync, renameSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { execFileSync } from 'node:child_process'
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, truncateSync, unlinkSync, writeFileSync, renameSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readAppendedLines, type FileCheckpoint } from '../src/worker/collector/tail-reader.ts'
 import { resolveSource, scanTranscripts, type TranscriptSource } from '../src/worker/collector/transcript-scanner.ts'
@@ -157,4 +158,44 @@ test('reports a missing projects folder and forgets deleted files', async () => 
 test('resolveSource prefers the setting, then CLAUDE_CONFIG_DIR', () => {
   assert.equal(resolveSource(join(root, 'x'), { CLAUDE_CONFIG_DIR: join(root, 'y') }).projectsDir, join(root, 'x', 'projects'))
   assert.equal(resolveSource('  ', { CLAUDE_CONFIG_DIR: join(root, 'y') }).projectsDir, join(root, 'y', 'projects'))
+})
+
+test('resolveSource expands leading tilde in setting and CLAUDE_CONFIG_DIR', () => {
+  const home = homedir()
+  assert.equal(resolveSource('~', {}).projectsDir, join(home, 'projects'))
+  assert.equal(resolveSource('~/.claude', {}).projectsDir, join(home, '.claude', 'projects'))
+  assert.equal(resolveSource('~\\.claude-alt', {}).projectsDir, join(home, '.claude-alt', 'projects'))
+  assert.equal(resolveSource('', { CLAUDE_CONFIG_DIR: '~/.claude-env' }).projectsDir, join(home, '.claude-env', 'projects'))
+})
+
+test('scanTranscripts continues past unreadable subdirectories while keeping root errors fatal', async () => {
+  const projects = join(root, 'claude-sub', 'projects')
+  const blocked = join(projects, 'a-blocked')
+  const readable = join(projects, 'z-readable')
+  mkdirSync(blocked, { recursive: true })
+  mkdirSync(readable, { recursive: true })
+  writeFileSync(join(readable, 'session.jsonl'), `${transcriptLine({ id: 'msg_ok' })}\n`)
+  const user = process.env.USERNAME
+  if (process.platform === 'win32' && user) {
+    execFileSync('icacls', [blocked, '/deny', `${user}:(R)`])
+  } else {
+    chmodSync(blocked, 0o000)
+  }
+  try {
+    const seen: string[] = []
+    const report = await scanTranscripts(resolveSource(join(root, 'claude-sub'), {}), new Map(), (outcome) => {
+      if (outcome.kind === 'request') seen.push(outcome.record.key)
+    })
+    assert.equal(report.status, 'ok')
+    assert.equal(report.filesSeen, 1)
+    assert.equal(seen.length, 1)
+    assert.equal(report.errors.length, 1)
+    assert.match(report.errors[0] ?? '', /EACCES|EPERM/)
+  } finally {
+    if (process.platform === 'win32' && user) {
+      execFileSync('icacls', [blocked, '/remove:d', user])
+    } else {
+      chmodSync(blocked, 0o755)
+    }
+  }
 })

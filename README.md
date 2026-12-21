@@ -41,7 +41,7 @@ Details:
 - Orca 1.4.248 or newer (`engines.orca`).
 - The plugin runs as a `trusted-worker`. Workers are not sandboxed; the plugin needs `node:fs` to read Claude Code transcripts: `~/.claude/projects/**/*.jsonl`, or under `CLAUDE_CONFIG_DIR`, or under the folder set in "Claude config folder". Files are opened read-only and never modified. Orca asks you to approve this access on install.
 - Capabilities: `storage:own`, `settings:own`, `notifications:show`.
-- No network access, no telemetry. Prompt and response text is never stored: only timestamps, model, token counts, session id, and the last folder name of the working directory.
+- No network access, no telemetry. Prompt and response text is never stored: usage metadata includes timestamps, identifiers, model, token counts, flags and the last working folder name. File checkpoints also retain transcript paths.
 
 ## Install locally
 
@@ -76,7 +76,7 @@ Settings → Plugins → Claude API Budget:
 | --- | --- | --- |
 | Session budget (USD) | 15 | 0.01 to 100000. Budget per window. |
 | Window length (hours) | 5 | 0.25 to 168. A change applies only to the window currently running. |
-| Budget window | Session | Session: a window starts at the first tracked request after the previous one ended and lasts the window length. Rolling: always the last N hours. A fixed schedule is deferred to 0.2. |
+| Budget window | Session | Session: a window starts at the first tracked request after the previous one ended and lasts the window length. Rolling windows and weekly totals cover (now - duration, now], including the current instant. A fixed schedule is deferred to 0.2. |
 | Daily budget (USD) | 0 (off) | Calendar day in the configured time zone. |
 | 7-day budget (USD) | 0 (off) | Rolling 168 hours. |
 | Status bar mode | Detailed | Detailed, Compact, Remaining. The command "Change Status Bar Mode" cycles them. |
@@ -85,7 +85,7 @@ Settings → Plugins → Claude API Budget:
 | Budget notifications | on | See below. |
 | Notify when a new session window starts | off | Only in session mode, and only if the window started in the last 10 minutes. |
 | Pricing | Official | Official list prices, or a custom profile (below). |
-| Claude config folder | empty | Empty means `CLAUDE_CONFIG_DIR`, else `~/.claude`. `projects/` inside it is scanned, including subagent folders. |
+| Claude config folder | empty | A leading ~ expands to your home directory. Empty means `CLAUDE_CONFIG_DIR`, else `~/.claude`. `projects/` inside it is scanned, including subagent folders. |
 | Polling interval (seconds) | 10 | 2 to 3600. Backup for `fs.watch`. |
 | Keep per-request history (days) | 90 | Minimum 31. Whole UTC days older than this are folded into daily totals (cost, request count, processed tokens) and the individual requests are dropped. |
 | Time zone | system | IANA name, for example `Asia/Ho_Chi_Minh`. Affects "today" and displayed times. An invalid name falls back to the system zone and is reported as a problem. |
@@ -94,7 +94,7 @@ Invalid setting values fall back to their defaults and are listed as problems in
 
 **Notifications.** Thresholds default to 80, 90 and 100 % and are edited in the dashboard Settings tab (up to 10 whole numbers from 1 to 500). Each threshold fires once per window: per session window, per calendar day, and for the rolling scopes (rolling window, 7 days) it re-arms after spend drops 5 points below the threshold. If several thresholds are crossed in one pass, only the highest is reported. Alerts apply to the window, daily and 7-day budgets that are enabled. Notifications are local estimates and say that provider quotas are not affected.
 
-**Third-party 5-hour reset alignment.** "Align Budget Reset" ends the current local session window now, so the next tracked request starts a new one. It changes local accounting only; it does not touch any provider quota. In rolling mode it does nothing.
+**Third-party 5-hour reset alignment.** "Align Budget Reset" closes the current local session through the reset millisecond. The next tracked request after that millisecond starts a new one. It changes local accounting only; it does not touch any provider quota. In rolling mode it does nothing.
 
 ## Custom provider pricing
 
@@ -131,7 +131,9 @@ Set Pricing to Custom, then save a profile JSON in the dashboard Settings tab:
 
 ## Dashboard
 
-A panel opened from Orca's sidebar. It shows the current window, today, 7 days, breakdowns, a daily chart (USD and million tokens), diagnostics, usage export (JSON or CSV), and the Settings tab for thresholds, aliases and custom pricing. It refreshes when the worker announces changes. The dashboard source (`src/panel/dashboard.tsx`) is still being written at the time of this README; this section describes its intended scope.
+A panel opened from Orca's sidebar. It shows the current window, today, 7 days, breakdowns, a daily chart (USD and million tokens), diagnostics, usage export (JSON or CSV), and the Settings tab for thresholds, aliases and custom pricing. It refreshes when the worker announces changes. The panel calls Orca's files.saveAs directly when you press Save CSV or Save JSON.
+
+The Save dialog accepts up to 64 MiB. Prepare export pins a snapshot of retained records and prices for up to ten minutes. Pages exclude projects by case-insensitive folder name. Starting another export or switching folders invalidates unfinished paging. Prepare again if it expires.
 
 ## Pricing
 
@@ -172,7 +174,7 @@ Anything unverified makes the request **incomplete**, and an incomplete request 
 - "Claude Code logs not found in ...": the `projects` folder does not exist. Set "Claude config folder", or check `CLAUDE_CONFIG_DIR`.
 - "No permission to read ...": the OS denied access to the folder, or the worker access was not approved. Re-approve the plugin and check folder permissions.
 - "Tracking is turned off in settings": enable Automatic tracking.
-- Numbers look low after changing the config folder: checkpoints are per folder, and the new folder is read from the start; previously stored requests remain.
+- Numbers look low after changing the config folder: checkpoints are per folder, and the new folder is read from the start; previously stored requests stay in their own profile. Return to that folder to see them again.
 - Open the dashboard Diagnostics tab for scan status, counts and skipped-line reasons, and read the worker log with `orca plugin logs local.qfa-claude-api-budget`.
 
 ## Development

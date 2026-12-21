@@ -1,6 +1,6 @@
 // Shared logic for packaging and validating the Orca plugin release tree.
 import {
-  copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync
+  copyFileSync, existsSync, mkdirSync, lstatSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync
 } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
@@ -211,15 +211,54 @@ export function planPackageFiles(root) {
   return { files, problems }
 }
 
+const OUTPUT_MARKER = '.qfa-package-output'
+
+/** @param {string} base @param {string} candidate */
+function inside(base, candidate) {
+  const path = relative(base, candidate)
+  return path !== '' && path !== '..' && !path.startsWith('..' + sep) && !isAbsolute(path)
+}
+
+/** @param {string} root @param {string} outDir @param {string[]} files */
+function outputProblem(root, outDir, files) {
+  if (!relative(root, outDir) || inside(outDir, root)) return 'Refusing to package over the repository or its parent'
+  for (let path = outDir; dirname(path) !== path; path = dirname(path)) {
+    if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) return 'Refusing a linked output path'
+  }
+  if (!existsSync(outDir)) return null
+  if (!statSync(outDir).isDirectory()) return 'Output must be a directory'
+  if (!readdirSync(outDir).length) return null
+  const marker = join(outDir, OUTPUT_MARKER)
+  const marked = lstatSync(marker, { throwIfNoEntry: false })?.isFile()
+  const standard = !relative(join(root, 'dist', 'plugin'), outDir)
+  if (!inside(join(root, 'dist'), outDir) && !marked) return 'Refusing unmarked, nonempty output outside dist'
+  if (existsSync(join(outDir, MANIFEST_NAME)) && existsSync(join(outDir, 'src'))) {
+    const generated = marked && readFileSync(marker, 'utf8') === JSON.stringify(files)
+    if (!standard && !generated) return 'Refusing to overwrite a plugin source tree'
+    if (standard && readManifest(outDir).id !== readManifest(root).id) return 'Unexpected plugin in output folder'
+    if (listFiles(outDir).some((name) => !lstatSync(join(outDir, name)).isFile() ||
+      (name !== OUTPUT_MARKER && !files.includes(name)))) {
+      return 'Refusing to overwrite a plugin tree with unexpected files'
+    }
+  }
+  return null
+}
+
 /**
- * Wipes outDir and copies the release tree into it.
+ * Copies the release tree only after validating the destination.
  * @param {{ root: string, outDir: string }} options
  * @returns {{ files: string[], problems: string[], totalBytes: number }}
  */
 export function buildPackage({ root, outDir }) {
   const plan = planPackageFiles(root)
   if (plan.problems.length > 0) return { ...plan, totalBytes: 0 }
-  rmSync(outDir, { recursive: true, force: true })
+  outDir = resolve(outDir)
+  const problem = outputProblem(root, outDir, plan.files)
+  if (problem) return { ...plan, problems: [problem], totalBytes: 0 }
+  const pluginTree = existsSync(join(outDir, MANIFEST_NAME)) && existsSync(join(outDir, 'src'))
+  if (!pluginTree) rmSync(outDir, { recursive: true, force: true })
+  mkdirSync(outDir, { recursive: true })
+  if (relative(join(root, 'dist', 'plugin'), outDir)) writeFileSync(join(outDir, OUTPUT_MARKER), JSON.stringify(plan.files))
   let totalBytes = 0
   for (const file of plan.files) {
     const target = join(outDir, file)

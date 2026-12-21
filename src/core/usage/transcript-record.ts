@@ -48,6 +48,7 @@ function toRecord(line: JsonObject, message: JsonObject, profileId: string): Par
   const ts = Date.parse(text(line.timestamp) ?? '')
   if (Number.isNaN(ts)) return { kind: 'skip', reason: 'bad-timestamp' }
   const usage = message.usage
+  const hasIterations = Array.isArray(usage.iterations) && usage.iterations.length > 0
   return {
     kind: 'request',
     record: {
@@ -62,7 +63,8 @@ function toRecord(line: JsonObject, message: JsonObject, profileId: string): Par
       ...optionalText('geo', usage.inference_geo),
       flags: {
         sidechain: line.isSidechain === true,
-        fallbackCredit: usage.fallback_credit !== undefined && usage.fallback_credit !== null
+        fallbackCredit: usage.fallback_credit !== undefined && usage.fallback_credit !== null,
+        ...(hasIterations ? { iterations: true } : {})
       }
     }
   }

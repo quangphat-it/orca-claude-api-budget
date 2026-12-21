@@ -1,7 +1,7 @@
 import { atom, Button, Callout, Code, Input, plugin, read, set, Stack, Text, Textarea, update } from 'orca'
 import type { StoredConfig } from '../core/settings.ts'
 import { describeError, settingsDraft, type SettingsDraft } from './state.ts'
-import { ErrorCallout } from './shared.tsx'
+import { ErrorCallout, exceedsBytes } from './shared.tsx'
 
 type SaveOutcome = { saving: boolean; problems: string[]; saved: boolean; error: string | null }
 type ParsedDraft = { config: StoredConfig | null; errors: string[] }
@@ -42,6 +42,10 @@ async function saveDraft(draft: SettingsDraft): Promise<void> {
   const parsed = parseDraft(draft)
   if (!parsed.config) {
     set(saveOutcome, { saving: false, problems: parsed.errors, saved: false, error: null })
+    return
+  }
+  if (exceedsBytes(JSON.stringify({ config: parsed.config }), 64 * 1024)) {
+    set(saveOutcome, { saving: false, problems: ['Settings exceed the 64 KiB request limit.'], saved: false, error: null })
     return
   }
   set(saveOutcome, { saving: true, problems: [], saved: false, error: null })

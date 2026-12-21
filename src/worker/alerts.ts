@@ -1,8 +1,11 @@
 // Which budgets can alert right now, and the words for an alert.
+import { DAY_MS, dayKey } from '../core/budget/aggregates.ts'
 import type { BudgetSnapshot } from '../core/budget/snapshot.ts'
 import { evaluateThresholds, type Alert, type AlertScope, type NotifyState } from '../core/budget/thresholds.ts'
 import { budgetUsd, countdown, estimate } from '../core/format/display.ts'
 import type { BudgetSettings } from '../core/settings.ts'
+
+const PRUNE_AGE_MS = 8 * DAY_MS
 
 export function alertScopes(
   snapshot: BudgetSnapshot,
@@ -27,7 +30,24 @@ export function alertScopes(
   if (snapshot.week.budget) {
     scopes.push({ key: 'rolling:7d', label: '7-day budget', percent: snapshot.week.budget.percent, rolling: true })
   }
-  return evaluateThresholds(state, scopes, thresholds)
+  const evaluated = evaluateThresholds(state, scopes, thresholds)
+  return { state: pruneNotifyState(evaluated.state, snapshot.generatedAt, settings.timeZone), alerts: evaluated.alerts }
+}
+
+function pruneNotifyState(state: NotifyState, now: number, timeZone: string): NotifyState {
+  const cutoff = now - PRUNE_AGE_MS
+  const cutoffDay = dayKey(cutoff, timeZone)
+  const fired: Record<string, number[]> = {}
+  for (const [key, list] of Object.entries(state.fired)) {
+    if (key.startsWith('session:')) {
+      const start = Number(key.slice('session:'.length))
+      if (Number.isFinite(start) && start < cutoff) continue
+    } else if (key.startsWith('day:')) {
+      if (key.slice('day:'.length) < cutoffDay) continue
+    }
+    fired[key] = list
+  }
+  return { fired }
 }
 
 export function alertText(alert: Alert, snapshot: BudgetSnapshot, settings: BudgetSettings): { title: string; body: string } {

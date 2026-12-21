@@ -136,5 +136,7 @@ export function onDay<T extends { ts: number }>(items: readonly T[], day: string
 export function countByModel(items: readonly UntrackedRequest[]): { model: string; count: number }[] {
   const counts = new Map<string, number>()
   for (const item of items) counts.set(item.model || '(none)', (counts.get(item.model || '(none)') ?? 0) + 1)
-  return [...counts.entries()].map(([model, count]) => ({ model, count })).sort((a, b) => b.count - a.count)
+  return [...counts.entries()]
+    .map(([model, count]) => ({ model, count }))
+    .sort((a, b) => b.count - a.count || (a.model < b.model ? -1 : a.model > b.model ? 1 : 0))
 }
