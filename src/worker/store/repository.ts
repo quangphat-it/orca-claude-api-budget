@@ -149,6 +149,10 @@ export class Repository {
     await this.#store.set('checkpoints', json({ v: SCHEMA_VERSION, ...batch.checkpoints }))
   }
 
+  async saveAnchors(anchors: readonly SessionAnchor[]): Promise<void> {
+    await this.#store.set('anchors', json({ v: SCHEMA_VERSION, anchors }))
+  }
+
   async saveHistory(days: Record<string, ArchivedDay>): Promise<void> {
     await this.#store.set('history', json({ v: SCHEMA_VERSION, days }))
   }

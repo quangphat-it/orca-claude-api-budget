@@ -3,7 +3,7 @@
 // spend falls `REARM_MARGIN` points below it.
 
 export type AlertScope = {
-  /** `session:<start>`, `day:<YYYY-MM-DD>`, `rolling:5h` or `rolling:7d`. */
+  /** `session:<start>`, `day:<YYYY-MM-DD>`, `rolling:window` or `rolling:7d`. */
   key: string
   label: string
   percent: number

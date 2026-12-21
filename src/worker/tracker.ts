@@ -373,7 +373,7 @@ export class BudgetTracker {
       if (JSON.stringify(before) === JSON.stringify(this.#anchors)) {
         return 'No session is running; the next tracked request starts one.'
       }
-      await this.#deps.storage.set('anchors', { v: 1, anchors: this.#anchors })
+      await this.#repository.saveAnchors(this.#anchors)
       await this.#publish()
       return 'Local budget window closed. The next tracked request starts a new one. Provider quotas are not affected.'
     })
