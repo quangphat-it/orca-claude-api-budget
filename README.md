@@ -2,7 +2,7 @@
 
 Shows an **estimated** Claude Code API spend in Orca's status bar and checks it against a **local budget** you configure (for example $15 per 5 hours). Spend is computed from Claude Code's local transcripts at Anthropic list prices.
 
-Status: version 0.1.0, not published. It has been tested only with automated tests and Orca's mock host (`orca/testing`). It has not been verified in a live Orca window.
+Status: version 0.1.0. Covered by automated tests (including Orca's mock host, `orca/testing`) and checked live as a development plugin in Orca 1.4.316 on Windows: both status bar items appear and update on their own. Not yet checked live: the dashboard, threshold notifications, and state after an Orca restart.
 
 ## Estimate, budget, and billed cost
 
@@ -60,13 +60,15 @@ Approve the worker access when asked, then check that the `5h` and `7d` status b
 
 ## Install from Git
 
-Not published yet; this will work only after the maintainer publishes a release. Use a pinned tag or commit:
+Release tags point to a commit that holds only the runtime files (branch `release`); `main` holds the development sources. Always install a pinned tag:
 
 ```
-https://github.com/OWNER/orca-claude-api-budget.git#v0.1.0
+orca plugin install https://github.com/quangphat-it/orca-claude-api-budget.git#v0.1.0
 ```
 
-`OWNER` is a placeholder. Git installs copy every file except `.git/`, so the release ref should contain only runtime files. Orca limits an install to 2000 files and 50 MiB, a panel entry to 10 MiB, and each TypeScript file to 1 MiB.
+or `orca plugin install quangphat-it/orca-claude-api-budget@v0.1.0`, or paste the URL in Orca Settings → Plugins → Install from Git. Without a ref Orca picks the newest `vX.Y.Z` tag. Orca then lists the access the plugin asks for (see above); approve it, and the plugin installs as `quangphat-it.qfa-claude-api-budget`. If you also loaded `dist/plugin` as a development folder, unload it first (`orca plugin dev unload dist/plugin`) so the two copies do not both show status bar items.
+
+Orca limits an install to 2000 files and 50 MiB, a panel entry to 10 MiB, and each TypeScript file to 1 MiB; the 0.1.0 release tree has 37 files and about 165 KB.
 
 ## Configure
 
