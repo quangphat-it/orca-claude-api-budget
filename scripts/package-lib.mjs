@@ -219,6 +219,11 @@ function inside(base, candidate) {
   return path !== '' && path !== '..' && !path.startsWith('..' + sep) && !isAbsolute(path)
 }
 
+/** @param {string} name */
+function isOrcaGenerated(name) {
+  return name === '.orca' || name.startsWith('.orca/') || name.startsWith('.orca\\')
+}
+
 /** @param {string} root @param {string} outDir @param {string[]} files */
 function outputProblem(root, outDir, files) {
   if (!relative(root, outDir) || inside(outDir, root)) return 'Refusing to package over the repository or its parent'
@@ -236,8 +241,9 @@ function outputProblem(root, outDir, files) {
     const generated = marked && readFileSync(marker, 'utf8') === JSON.stringify(files)
     if (!standard && !generated) return 'Refusing to overwrite a plugin source tree'
     if (standard && readManifest(outDir).id !== readManifest(root).id) return 'Unexpected plugin in output folder'
-    if (listFiles(outDir).some((name) => !lstatSync(join(outDir, name)).isFile() ||
-      (name !== OUTPUT_MARKER && !files.includes(name)))) {
+    // Orca writes .orca/ into a dev-loaded folder and skips it when loading, so it is not a stray file.
+    if (listFiles(outDir).some((name) => !isOrcaGenerated(name) && (!lstatSync(join(outDir, name)).isFile() ||
+      (name !== OUTPUT_MARKER && !files.includes(name))))) {
       return 'Refusing to overwrite a plugin tree with unexpected files'
     }
   }

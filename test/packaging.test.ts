@@ -155,6 +155,17 @@ test('packaging refuses unrelated nonempty outputs and protects source trees', (
   assert.deepEqual(buildPackage({ root, outDir }).problems, [])
 })
 
+test('repackaging dist/plugin tolerates the .orca folder Orca writes when the folder is dev-loaded', () => {
+  writeManifest()
+  write('src/main.ts', 'export {}')
+  write('src/panel.tsx', 'export {}')
+  const outDir = join(root, 'dist', 'plugin')
+  assert.deepEqual(buildPackage({ root, outDir }).problems, [])
+  write('dist/plugin/.orca/types/tsconfig.json', '{}')
+  assert.deepEqual(buildPackage({ root, outDir }).problems, [])
+  assert.ok(existsSync(join(outDir, 'src/main.ts')))
+})
+
 test('documentation describes implemented dashboard and export isolation', () => {
   for (const file of ['README.md', 'ARCHITECTURE.md', 'CHANGELOG.md']) {
     const doc = readFileSync(join(REPO_ROOT, file), 'utf8')
