@@ -1,0 +1,53 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "qfa-claude-api-budget",
+  "name": "Claude API Budget",
+  "version": "0.1.0",
+  "description": "Estimates Claude Code API spend from local transcripts at Anthropic list prices and shows a 5-hour budget and 7-day total in the status bar.",
+  "author": { "name": "Trương Quang Phát" },
+  "license": "MIT",
+  "engines": { "orca": ">=1.4.248" },
+  "pluginApi": 1,
+  "main": "src/worker/main.ts",
+  "contributes": {
+    "panels": [
+      { "id": "dashboard", "title": "Claude API Budget", "icon": "gauge", "entry": "src/panel/dashboard.tsx", "ui": "components" }
+    ],
+    "commands": [
+      { "id": "openDashboard", "title": "Claude API Budget: Open Dashboard" },
+      { "id": "refresh", "title": "Claude API Budget: Refresh Usage" },
+      { "id": "openSettings", "title": "Claude API Budget: Open Settings" },
+      { "id": "cycleStatusBarMode", "title": "Claude API Budget: Change Status Bar Mode" },
+      { "id": "rebuildHistory", "title": "Claude API Budget: Rebuild Usage History" },
+      { "id": "exportUsage", "title": "Claude API Budget: Export Usage" },
+      { "id": "alignReset", "title": "Claude API Budget: Align Budget Reset" }
+    ],
+    "statusBarItems": [
+      { "id": "budget-5h", "text": "5h: loading…", "icon": "gauge", "tone": "neutral", "tooltip": "Claude API Budget", "command": "openDashboard" },
+      { "id": "budget-7d", "text": "7d: loading…", "icon": "bar-chart-3", "tone": "neutral", "tooltip": "Claude API Budget", "command": "openDashboard" }
+    ],
+    "settings": [
+      { "key": "sessionBudgetUsd", "title": "Session budget (USD)", "description": "Local monitoring budget per window. Not a provider quota.", "type": "number", "default": 15, "minimum": 0.01, "maximum": 100000 },
+      { "key": "sessionHours", "title": "Window length (hours)", "type": "number", "default": 5, "minimum": 0.25, "maximum": 168 },
+      { "key": "windowMode", "title": "Budget window", "description": "Session: starts at the first request after the last window ended. Rolling: always the last N hours.", "type": "string", "enum": ["session", "rolling"], "enumLabels": ["Session (starts at first request)", "Rolling (last N hours)"], "default": "session" },
+      { "key": "dailyBudgetUsd", "title": "Daily budget (USD, 0 = off)", "type": "number", "default": 0, "minimum": 0, "maximum": 1000000 },
+      { "key": "weeklyBudgetUsd", "title": "7-day budget (USD, 0 = off)", "type": "number", "default": 0, "minimum": 0, "maximum": 10000000 },
+      { "key": "statusBarMode", "title": "Status bar mode", "type": "string", "enum": ["detailed", "compact", "remaining"], "enumLabels": ["Detailed", "Compact", "Remaining"], "default": "detailed" },
+      { "key": "showWeeklyItem", "title": "Show the 7-day status bar item", "type": "boolean", "default": true },
+      { "key": "trackingEnabled", "title": "Automatic tracking", "type": "boolean", "default": true },
+      { "key": "notificationsEnabled", "title": "Budget notifications", "description": "Thresholds are edited in the dashboard (default 80, 90, 100 %).", "type": "boolean", "default": true },
+      { "key": "notifyNewSession", "title": "Notify when a new session window starts", "type": "boolean", "default": false },
+      { "key": "pricingMode", "title": "Pricing", "description": "Custom uses the profile saved in the dashboard.", "type": "string", "enum": ["official", "custom"], "enumLabels": ["Official Anthropic list prices", "Custom provider profile"], "default": "official" },
+      { "key": "claudeConfigDir", "title": "Claude config folder", "description": "Empty: CLAUDE_CONFIG_DIR, else ~/.claude. Transcripts are read from its projects folder.", "type": "string", "default": "", "maxLength": 1024, "placeholder": "~/.claude" },
+      { "key": "pollIntervalSeconds", "title": "Polling interval (seconds)", "description": "Backup for file watching.", "type": "integer", "default": 10, "minimum": 2, "maximum": 3600 },
+      { "key": "retentionDays", "title": "Keep per-request history (days)", "description": "Older requests are folded into daily totals.", "type": "integer", "default": 90, "minimum": 31, "maximum": 3650 },
+      { "key": "timeZone", "title": "Time zone", "description": "IANA name such as Asia/Ho_Chi_Minh. Empty uses the system zone.", "type": "string", "default": "", "maxLength": 64 }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" }
+  ]
+}
