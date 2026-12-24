@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { BudgetTracker, STATUS_ITEM_5H, STATUS_ITEM_7D, type StatusItemUpdate, type TrackerDeps } from '../src/worker/tracker.ts'
 import { DEFAULT_CONFIG } from '../src/core/settings.ts'
-import { Repository } from '../src/worker/store/repository.ts'
-import { makeRequest, HOUR, T0, transcriptLine, usageBlock } from './helpers.ts'
+import { Repository, shardDay, StoreVersionError } from '../src/worker/store/repository.ts'
+import { resolveSource } from '../src/worker/collector/transcript-scanner.ts'
+import { makeRequest, HOUR, OrcaLimitedStore, ORCA_FILE_LIMIT, T0, transcriptLine, usageBlock } from './helpers.ts'
 
 let root: string
 
@@ -34,9 +35,10 @@ class MemoryStore {
   }
 }
 
-type Harness = { tracker: BudgetTracker; items: StatusItemUpdate[]; notes: { title: string; body: string }[]; clock: { now: number }; store: MemoryStore; transcript: string }
+type TestStore = MemoryStore | OrcaLimitedStore
+type Harness = { tracker: BudgetTracker; items: StatusItemUpdate[]; notes: { title: string; body: string }[]; clock: { now: number }; store: TestStore; transcript: string }
 
-function harness(settings: Record<string, unknown> = {}, store = new MemoryStore()): Harness {
+function harness(settings: Record<string, unknown> = {}, store: TestStore = new MemoryStore()): Harness {
   const configDir = join(root, 'claude')
   const dir = join(configDir, 'projects', '-work-shop')
   mkdirSync(dir, { recursive: true })
@@ -183,7 +185,7 @@ test('export pages carry metadata only', async () => {
   assert.ok(!JSON.stringify(page).includes('SYNTHETIC CONTENT'))
 })
 
-function storedKey(store: MemoryStore, suffix: string): string {
+function storedKey(store: TestStore, suffix: string): string {
   const key = [...store.data.keys()].find((item) => item.endsWith(suffix))
   assert.ok(key)
   return key
@@ -217,14 +219,15 @@ test('archive replay replaces totals and respects project exclusions and cache T
   h.clock.now += 32 * 24 * HOUR
   await h.tracker.scan()
   const key = storedKey(h.store, 'history')
-  const history = h.store.data.get(key) as { days: Record<string, { requests: number; processedTokens: number }> }
+  const history = h.store.data.get(key)
   h.store.data.set(shard, records)
   const restart = harness({ retentionDays: 31 }, h.store)
   restart.clock.now = h.clock.now
   await restart.tracker.start()
   assert.deepEqual(h.store.data.get(key), history)
-  assert.equal(history.days['2026-12-20']?.requests, 1)
-  assert.equal(history.days['2026-12-20']?.processedTokens, 10)
+  const days = (await loadStored(h.store)).history
+  assert.equal(days['2026-12-20']?.requests, 1)
+  assert.equal(days['2026-12-20']?.processedTokens, 10)
 })
 
 test('storage rejects malformed records checkpoints and anchors', async () => {
@@ -254,7 +257,7 @@ for (const action of ['saveConfig', 'reloadConfig', 'reloadSettings'] as const) 
       settings.sessionHours = 6
       await h.tracker[action]()
     }
-    const stored = h.store.data.get(storedKey(h.store, 'anchors')) as { anchors: { durationMs: number }[] }
+    const stored = await loadStored(h.store)
     assert.equal(stored.anchors[0]?.durationMs, (action === 'reloadSettings' ? 6 : 5) * HOUR)
   })
 }
@@ -348,4 +351,185 @@ test('twenty thousand distinct models fit in a dashboard response', async () => 
   assert.ok(Buffer.byteLength(JSON.stringify(data)) < 1024 * 1024)
   assert.equal(data.diagnostics.detectedModelsOmitted, 19_950)
   assert.equal(data.snapshot.exclusions.excludedModelsOmitted, 19_980)
+})
+
+const DAY = 24 * HOUR
+
+function profileIdOf(store: TestStore): string {
+  const key = [...store.data.keys()].find((name) => /^p:.+:checkpoints$/.test(name))
+  assert.ok(key)
+  return key.slice(2, -':checkpoints'.length)
+}
+
+function loadStored(store: TestStore) {
+  return new Repository(store, profileIdOf(store)).load()
+}
+
+function messageId(i: number): string {
+  return 'msg_011Cha' + String(i).padStart(24, '0')
+}
+
+function storeProblems(problems: readonly string[]): string[] {
+  return problems.filter((problem) => /storage|saving/i.test(problem))
+}
+
+/** Adds filler keys until the pretty-printed file is within `headroom` bytes of Orca's cap. */
+function fillStore(store: OrcaLimitedStore, headroom: number): void {
+  let index = 0
+  while (store.fileBytes + 200_100 < ORCA_FILE_LIMIT - headroom) store.data.set(`filler-${index++}`, 'x'.repeat(200_000))
+  store.data.set('filler-last', '')
+  store.data.set('filler-last', 'x'.repeat(ORCA_FILE_LIMIT - headroom - store.fileBytes))
+  assert.equal(store.fileBytes, ORCA_FILE_LIMIT - headroom)
+}
+
+test('a day larger than one Orca value is stored in chunks and survives a restart', async () => {
+  const store = new OrcaLimitedStore()
+  const h = harness({}, store)
+  writeFileSync(h.transcript, Array.from({ length: 4000 }, (_, i) => spend(messageId(i), i + 1, T0 + i * 1000)).join(''))
+  await h.tracker.start()
+  assert.deepEqual((await h.tracker.dashboard()).diagnostics.problems, [])
+  const dayKeys = [...store.data.keys()].filter((key) => key.includes(':shard:2026-12-20'))
+  assert.ok(dayKeys.length > 1)
+  for (const value of store.data.values()) assert.ok(Buffer.byteLength(JSON.stringify(value)) <= 200 * 1024)
+  const restarted = harness({}, store)
+  await restarted.tracker.start()
+  assert.equal((await restarted.tracker.exportPage(0)).total, 4000)
+  assert.equal(last(restarted.items, STATUS_ITEM_7D)?.text, last(h.items, STATUS_ITEM_7D)?.text)
+  restarted.clock.now += 92 * DAY
+  await restarted.tracker.scan()
+  assert.deepEqual([...store.data.keys()].filter((key) => key.includes(':shard:')), [])
+})
+
+test('usage beyond the storage budget folds the oldest days and never recounts them', async () => {
+  const store = new OrcaLimitedStore()
+  const h = harness({}, store)
+  const lines: string[] = []
+  for (let day = 0; day < 30; day++) {
+    for (let i = 0; i < 150; i++) {
+      const id = messageId(day * 1000 + i)
+      lines.push(transcriptLine({ id, timestamp: new Date(T0 - day * DAY + i * 1000).toISOString(), sessionId: id + 's'.repeat(1000) }))
+    }
+  }
+  writeFileSync(h.transcript, lines.join('\n') + '\n')
+  await h.tracker.start()
+  assert.deepEqual(storeProblems((await h.tracker.dashboard()).diagnostics.problems), [])
+  assert.ok(store.fileBytes <= ORCA_FILE_LIMIT)
+  const stored = await loadStored(store)
+  const archived = Object.keys(stored.history)
+  assert.ok(archived.length > 0)
+  const liveFrom = new Date(h.clock.now - 7 * DAY).toISOString().slice(0, 10)
+  assert.ok(archived.every((day) => day < liveFrom))
+  const archivedRequests = Object.values(stored.history).reduce((sum, day) => sum + day.requests, 0)
+  assert.equal(archivedRequests + stored.records.length, 4500)
+  store.data.delete(storedKey(store, ':checkpoints'))
+  const restarted = harness({}, store)
+  await restarted.tracker.start()
+  const again = await loadStored(store)
+  assert.deepEqual(again.history, stored.history)
+  assert.equal(again.records.length, stored.records.length)
+})
+
+test('a full storage does not stop tracking; the problem is shown and the write retried', async () => {
+  const store = new OrcaLimitedStore()
+  fillStore(store, 20)
+  const h = harness({}, store)
+  writeFileSync(h.transcript, spend('msg_1', 642_000))
+  await h.tracker.start()
+  assert.equal(last(h.items, STATUS_ITEM_5H)?.text, '5h: ~$6.42/$15 · 43% · 2h34m')
+  assert.equal(storeProblems((await h.tracker.dashboard()).diagnostics.problems).length, 1)
+  for (const key of [...store.data.keys()]) if (key.startsWith('filler-')) store.data.delete(key)
+  await h.tracker.scan()
+  assert.deepEqual(storeProblems((await h.tracker.dashboard()).diagnostics.problems), [])
+  const restarted = harness({}, store)
+  await restarted.tracker.start()
+  assert.equal(last(restarted.items, STATUS_ITEM_5H)?.text, '5h: ~$6.42/$15 · 43% · 2h34m')
+})
+
+test('sparse usage over years stays under the storage key limit', async () => {
+  const store = new OrcaLimitedStore()
+  const h = harness({ retentionDays: 3650 }, store)
+  writeFileSync(h.transcript, Array.from({ length: 1100 }, (_, i) => spend(messageId(i), 1, T0 - i * DAY)).join(''))
+  await h.tracker.start()
+  assert.deepEqual(storeProblems((await h.tracker.dashboard()).diagnostics.problems), [])
+  assert.ok(store.data.size < 1024)
+  const stored = await loadStored(store)
+  assert.equal(Object.keys(stored.history).length + stored.records.length, 1100)
+})
+
+const ODD_RECORDS = [
+  makeRequest({ key: 'x:msg_a', ts: T0 - 5 * HOUR }),
+  makeRequest({ key: 'x:!msg', ts: T0 - 5 * HOUR, model: '', sessionId: '', project: 'a;b,c|d%e"f\\g\n\u754c~', usage: {} }),
+  makeRequest({ key: 'other:msg_c', ts: T0 - 4 * HOUR, usage: { input: 0, webFetch: 7, thinking: 2 ** 60 } }),
+  makeRequest({ key: 'x:msg_d', ts: T0 - 3 * HOUR, flags: { sidechain: true, fallbackCredit: true, iterations: false } }),
+  makeRequest({ key: 'x:msg_e', ts: T0 - 2 * DAY, flags: { sidechain: false, fallbackCredit: false, iterations: true } }),
+  ...[{ serviceTier: 'priority' }, { speed: '' }, { geo: 'eu,1' }].map((fields, i) => {
+    const record = makeRequest({ key: `x:msg_f${i}`, ts: T0 - HOUR })
+    Reflect.deleteProperty(record, 'serviceTier')
+    Reflect.deleteProperty(record, 'speed')
+    Reflect.deleteProperty(record, 'geo')
+    return { ...record, ...fields }
+  })
+]
+
+function byKey<T extends { key: string }>(records: readonly T[]): T[] {
+  return [...records].sort((a, b) => (a.key < b.key ? -1 : 1))
+}
+
+function seedVersion1(store: TestStore, prefix: string, records: readonly ReturnType<typeof makeRequest>[]): void {
+  store.data.set('meta', { schemaVersion: 1 })
+  for (const record of records) {
+    const key = `${prefix}shard:${new Date(record.ts).toISOString().slice(0, 10)}`
+    const shard = (store.data.get(key) ?? { v: 1, records: [] }) as { records: unknown[] }
+    shard.records.push(record)
+    store.data.set(key, shard)
+  }
+}
+
+test('version 1 storage migrates losslessly to compact version 2', async () => {
+  const store = new OrcaLimitedStore()
+  seedVersion1(store, 'p:x:', ODD_RECORDS)
+  const checkpoint = { offset: 10, size: 20, mtimeMs: 1766217600123.456, ino: '42', head: 'ab;c', headLength: 9 }
+  const checkpoints = { profileId: 'x', files: { 'C:\\Users\\a;b\\s,1.jsonl': checkpoint } }
+  const anchors = [{ start: T0, durationMs: 5 * HOUR }, { start: T0 + 6 * HOUR, durationMs: HOUR, closed: true as const }]
+  const history = { '2026-01-01': { costNano: 1.5, requests: 2, processedTokens: 30 } }
+  store.data.set('p:x:checkpoints', { v: 1, ...checkpoints })
+  store.data.set('p:x:anchors', { v: 1, anchors })
+  store.data.set('p:x:history', { v: 1, days: history })
+  const repository = new Repository(store, 'x')
+  const before = await repository.load()
+  assert.deepEqual(before.problems, [])
+  assert.ok(before.legacy.history)
+  await repository.saveHistory(before.history)
+  const shards = new Map(before.legacy.days.map((day) => [day, before.records.filter((record) => shardDay(record.ts) === day)]))
+  await repository.saveBatch({ shards, anchors: before.anchors, notify: before.notify, checkpoints: before.checkpoints ?? checkpoints })
+  assert.deepEqual(store.data.get('meta'), { schemaVersion: 2 })
+  for (const [key, value] of store.data) if (!['meta', 'p:x:notify'].includes(key)) assert.equal(typeof value, 'string', key)
+  const after = await new Repository(store, 'x').load()
+  assert.deepEqual(byKey(after.records), byKey(ODD_RECORDS))
+  assert.deepEqual(after.checkpoints, checkpoints)
+  assert.deepEqual(after.anchors, anchors)
+  assert.deepEqual(after.history, history)
+  assert.deepEqual(after.problems, [])
+})
+
+test('a nearly full version 1 store migrates on start without a storage problem', async () => {
+  const store = new OrcaLimitedStore()
+  const probe = harness({}, store)
+  const prefix = `p:${resolveSource(join(root, 'claude'), {}).profileId}:`
+  const records = Array.from({ length: 6000 }, (_, i) =>
+    makeRequest({ key: prefix.slice(2) + messageId(i), ts: probe.clock.now - Math.floor(i / 300) * DAY - i * 1000 }))
+  seedVersion1(store, prefix, records)
+  fillStore(store, 20)
+  writeFileSync(probe.transcript, '')
+  await probe.tracker.start()
+  assert.deepEqual((await probe.tracker.dashboard()).diagnostics.problems, [])
+  assert.ok(store.fileBytes < ORCA_FILE_LIMIT - 1_000_000)
+  assert.ok([...store.data.values()].every((value) => typeof value === 'string' || !('records' in (value as object))))
+  assert.equal((await probe.tracker.exportPage(0)).total, 6000)
+})
+
+test('storage written by a newer plugin is refused', async () => {
+  const store = new MemoryStore()
+  store.data.set('meta', { schemaVersion: 3 })
+  await assert.rejects(new Repository(store, 'x').load(), StoreVersionError)
 })

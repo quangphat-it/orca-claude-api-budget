@@ -20,7 +20,7 @@ import type { FileCheckpoint } from './collector/tail-reader.ts'
 import { resolveSource, scanTranscripts, type ScanReport, type TranscriptSource } from './collector/transcript-scanner.ts'
 import { buildDiagnostics } from './diagnostics.ts'
 import { alertScopes, alertText } from './alerts.ts'
-import { Repository, shardDay, type ArchivedDay, type KeyValueStore } from './store/repository.ts'
+import { Repository, shardDay, type ArchivedDay, type DayFootprint, type KeyValueStore } from './store/repository.ts'
 
 export type StatusItemUpdate = StatusItemView & { id: string; visible: boolean }
 
@@ -49,9 +49,23 @@ type PinnedExport = {
   timer: NodeJS.Timeout
 }
 const HOUR_MS = 3_600_000
+/** Raw requests may fill this much of Orca's 5 MiB storage file (measured pretty-printed, as Orca
+ *  does); the rest is headroom for checkpoints, history, windows, notify state and config. */
+const RAW_BUDGET_BYTES = 4 * 1024 * 1024
+/** Keeps most of Orca's 1024-key limit free for chunked checkpoints, history and other profiles. */
+const RAW_BUDGET_KEYS = 600
+/** Today and the 7 days before stay raw: the 5h and 7d windows need individual requests. */
+const LIVE_RAW_DAYS = 8
 const NEW_SESSION_NOTICE_MS = 10 * 60_000
 
 type ScanState = { report: ScanReport | null; at: number | null; ms: number | null }
+
+/** Storage errors carry no usage data, but a disk error could name a path; keep one short line. */
+function sanitizeReason(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  const line = message.split('\n')[0] ?? ''
+  return line.replace(/(?:[A-Za-z]:)?[\\/][^\s'"]*/g, '<path>').slice(0, 120) || 'unknown error'
+}
 
 export class BudgetTracker {
   readonly #deps: TrackerDeps
@@ -59,10 +73,14 @@ export class BudgetTracker {
   #pinned: PinnedExport | null = null
   #settings: BudgetSettings = DEFAULT_SETTINGS
   #config: StoredConfig = DEFAULT_CONFIG
-  #problems = { settings: [] as string[], config: [] as string[], store: [] as string[] }
+  #problems = { settings: [] as string[], config: [] as string[], store: [] as string[], write: [] as string[] }
   #source: TranscriptSource
   #index = new RequestIndex()
   readonly #dayKeys = new Map<string, Set<string>>()
+  readonly #footprints = new Map<string, DayFootprint>()
+  /** Days and history whose last write failed or is still due; the next persist writes them. */
+  #unsaved = new Set<string>()
+  #historyUnsaved = false
   #checkpoints = new Map<string, FileCheckpoint>()
   #anchors: SessionAnchor[] = []
   #notifyState: NotifyState = EMPTY_NOTIFY_STATE
@@ -113,8 +131,13 @@ export class BudgetTracker {
     this.#scan = { report: null, at: null, ms: null }
     this.#checkpoints.clear()
     this.#problems.store = stored.problems
+    this.#problems.write = []
     for (const record of stored.records) this.#index.upsert(record)
     for (const record of this.#index.values()) this.#addDayKey(record)
+    this.#footprints.clear()
+    for (const day of this.#dayKeys.keys()) this.#measureDay(day)
+    this.#unsaved = new Set(stored.legacy.days)
+    this.#historyUnsaved = stored.legacy.history
     if (stored.checkpoints?.profileId === this.#source.profileId) {
       this.#checkpoints = new Map(Object.entries(stored.checkpoints.files))
     }
@@ -169,8 +192,10 @@ export class BudgetTracker {
       if (outcome.reason !== 'not-usage') this.#skips[outcome.reason] = (this.#skips[outcome.reason] ?? 0) + 1
       return
     }
-    // Requests older than retention were already archived; reading them again would recount.
-    if (shardDay(outcome.record.ts) < shardDay(horizon)) return
+    // Archived days (past retention, or folded to fit storage) are already in history; reading
+    // their requests again would recount them.
+    const day = shardDay(outcome.record.ts)
+    if (day < shardDay(horizon) || Object.hasOwn(this.#history, day)) return
     const result = this.#index.upsert(outcome.record)
     if (result.outcome === 'unchanged') return
     if (result.previous) {
@@ -193,23 +218,59 @@ export class BudgetTracker {
     if (this.#dayKeys.get(day)?.delete(record.key)) dirtyDays.add(day)
   }
 
-  /** Moves whole UTC days older than retention into daily totals. */
+  #dayRecords(day: string): RequestRecord[] {
+    const keys = this.#dayKeys.get(day) ?? new Set<string>()
+    return [...keys].map((key) => this.#index.get(key)).filter((record): record is RequestRecord => !!record)
+  }
+
+  #measureDay(day: string): void {
+    const records = this.#dayRecords(day)
+    if (records.length === 0) this.#footprints.delete(day)
+    else this.#footprints.set(day, this.#repository.measureDay(day, records))
+  }
+
+  /** Moves whole UTC days into daily totals: those older than retention, then the oldest while raw requests exceed the storage budget. */
   #prune(horizon: number, dirtyDays: Set<string>): boolean {
+    for (const day of dirtyDays) this.#measureDay(day)
+    const days = this.#daysToFold(horizon)
+    for (const day of days) this.#fold(day, dirtyDays)
+    if (days.length > 0) this.#ledger = null
+    return days.length > 0
+  }
+
+  #daysToFold(horizon: number): string[] {
     const horizonDay = shardDay(horizon)
-    let pruned = false
-    for (const [day, keys] of this.#dayKeys) {
-      if (day >= horizonDay) continue
-      const records = [...keys].map((key) => this.#index.get(key)).filter((record): record is RequestRecord => !!record)
-      const ledger = buildLedger(records, this.#pricingContext(), this.#config.excludedProjects)
+    const liveFrom = shardDay(this.#deps.now() - (LIVE_RAW_DAYS - 1) * DAY_MS)
+    const days = [...this.#footprints.keys()].sort()
+    const folded = days.filter((day) => day < horizonDay || Object.hasOwn(this.#history, day))
+    const kept = days.filter((day) => !folded.includes(day))
+    let bytes = 0
+    let keys = 0
+    for (const day of kept) {
+      bytes += this.#footprints.get(day)?.bytes ?? 0
+      keys += this.#footprints.get(day)?.keys ?? 0
+    }
+    for (const day of kept) {
+      if ((bytes <= RAW_BUDGET_BYTES && keys <= RAW_BUDGET_KEYS) || day >= liveFrom) break
+      bytes -= this.#footprints.get(day)?.bytes ?? 0
+      keys -= this.#footprints.get(day)?.keys ?? 0
+      folded.push(day)
+    }
+    return folded
+  }
+
+  #fold(day: string, dirtyDays: Set<string>): void {
+    // History is written before raw requests are deleted, so a day found in both is the
+    // remainder of an interrupted fold: its history total is complete and is kept.
+    if (!Object.hasOwn(this.#history, day)) {
+      const ledger = buildLedger(this.#dayRecords(day), this.#pricingContext(), this.#config.excludedProjects)
       const { costNano, requests, processedTokens } = summarize(ledger.tracked)
       this.#history[day] = { costNano, requests, processedTokens }
-      for (const key of keys) this.#index.delete(key)
-      this.#dayKeys.delete(day)
-      dirtyDays.add(day)
-      pruned = true
     }
-    if (pruned) this.#ledger = null
-    return pruned
+    for (const key of this.#dayKeys.get(day) ?? []) this.#index.delete(key)
+    this.#dayKeys.delete(day)
+    this.#footprints.delete(day)
+    dirtyDays.add(day)
   }
 
   #updateAnchors(): void {
@@ -221,18 +282,36 @@ export class BudgetTracker {
   }
 
   async #persist(dirtyDays: ReadonlySet<string>, pruned: boolean): Promise<void> {
-    const shards = new Map<string, RequestRecord[]>()
-    for (const day of dirtyDays) {
-      const keys = this.#dayKeys.get(day) ?? new Set<string>()
-      shards.set(day, [...keys].map((key) => this.#index.get(key)).filter((record): record is RequestRecord => !!record))
-    }
-    if (pruned) await this.#repository.saveHistory(this.#history)
-    await this.#repository.saveBatch({
-      shards,
-      anchors: this.#anchors,
-      notify: this.#notifyState,
-      checkpoints: { profileId: this.#source.profileId, files: Object.fromEntries(this.#checkpoints) }
+    for (const day of dirtyDays) this.#unsaved.add(day)
+    if (pruned) this.#historyUnsaved = true
+    const saved = await this.#tryWrite(async () => {
+      if (this.#historyUnsaved) await this.#repository.saveHistory(this.#history)
+      this.#historyUnsaved = false
+      const shards = new Map([...this.#unsaved].map((day) => [day, this.#dayRecords(day)]))
+      await this.#repository.saveBatch({
+        shards,
+        anchors: this.#anchors,
+        notify: this.#notifyState,
+        checkpoints: { profileId: this.#source.profileId, files: Object.fromEntries(this.#checkpoints) }
+      })
     })
+    if (!saved) return
+    this.#unsaved.clear()
+    this.#problems.write = []
+  }
+
+  /** A failed write (Orca's size limits, disk errors) leaves memory authoritative: tracking goes
+   *  on, the problem is shown, and the next persist writes the unsaved state again. */
+  async #tryWrite(work: () => Promise<void>): Promise<boolean> {
+    try {
+      await work()
+      return true
+    } catch (error) {
+      const reason = sanitizeReason(error)
+      this.#problems.write = [`Saving usage data failed (${reason}); tracking continues from memory and saving is retried on the next update`]
+      this.#deps.log(`storage write failed: ${reason}`)
+      return false
+    }
   }
 
   #pricingContext(): PricingContext {
@@ -264,7 +343,7 @@ export class BudgetTracker {
   }
 
   #problemsList(): string[] {
-    const list = [...this.#problems.settings, ...this.#problems.config, ...this.#problems.store]
+    const list = [...this.#problems.settings, ...this.#problems.config, ...this.#problems.store, ...this.#problems.write]
     const sourceProblem = this.#sourceProblem()
     if (sourceProblem) list.push(sourceProblem)
     if (this.#settings.pricingMode === 'custom' && !this.#config.customProfile) {
@@ -286,7 +365,7 @@ export class BudgetTracker {
     const snapshot = this.snapshot()
     const view = statusBarView(snapshot, this.#settings, {
       lastUpdateAt: this.#lastUpdateAt,
-      problem: this.#sourceProblem(),
+      problem: this.#sourceProblem() ?? this.#problems.write[0] ?? null,
       pricingLabel: this.#settings.pricingMode === 'custom' && this.#config.customProfile ? `Custom "${this.#config.customProfile.name}"` : 'Official list prices'
     })
     await this.#pushItem({ id: STATUS_ITEM_5H, visible: true, ...view.fiveHour })
@@ -306,7 +385,7 @@ export class BudgetTracker {
     const { state, alerts } = alertScopes(snapshot, this.#settings, this.#notifyState, this.#config.thresholds)
     const changed = JSON.stringify(state) !== JSON.stringify(this.#notifyState)
     this.#notifyState = state
-    if (changed) await this.#repository.saveNotify(state)
+    if (changed) await this.#tryWrite(() => this.#repository.saveNotify(state))
     if (!this.#settings.notificationsEnabled) return
     for (const alert of alerts) {
       const { title, body } = alertText(alert, snapshot, this.#settings)
@@ -335,7 +414,7 @@ export class BudgetTracker {
     this.#ledger = null
     const before = JSON.stringify(this.#anchors)
     this.#updateAnchors()
-    if (before !== JSON.stringify(this.#anchors)) await this.#repository.saveAnchors(this.#anchors)
+    if (before !== JSON.stringify(this.#anchors)) await this.#tryWrite(() => this.#repository.saveAnchors(this.#anchors))
     await this.#publish()
   }
 
@@ -397,7 +476,7 @@ export class BudgetTracker {
       if (JSON.stringify(before) === JSON.stringify(this.#anchors)) {
         return 'No session is running; the next tracked request starts one.'
       }
-      await this.#repository.saveAnchors(this.#anchors)
+      await this.#tryWrite(() => this.#repository.saveAnchors(this.#anchors))
       await this.#publish()
       return 'Local budget window closed. The next tracked request starts a new one. Provider quotas are not affected.'
     })
